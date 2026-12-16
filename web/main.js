@@ -1,5 +1,5 @@
 import './style.css'
-import { $, esc, privacy, usd0, usd2, pct, f1, clip, axis, niceStep, icon, brandHTML, mName, mShort, dShort, dMed, dLong, rel, ym } from './util.js'
+import { $, esc, privacy, usd0, usd2, pct, f1, clip, axis, niceStep, icon, brandHTML, mName, mShort, dShort, dMed, dLong, rel, ym, nwChange } from './util.js'
 
 /* ---------- API ---------- */
 async function api(path, options, withTotal) {
@@ -204,9 +204,9 @@ function nwHTML() {
   const pts = nwPoints()
   if (!pts.length) return `<div class="nwbig">—</div><div class="nwd">No balance history for these months.</div><p class="cap">Balances are recorded at each sync. <button class="linkbtn" data-act="go" data-v="settings">Settings ${icon('arrow', 14)}</button></p>`
   const ms = periodMonths(), first = ms[0] + '-01', last = ms.at(-1) + '-31'
-  const inP = pts.filter(p => p.date >= first && p.date <= last)
+  const df = nwChange(pts, first, last)
   let d
-  if (inP.length > 1) { const a = inP[0], b = inP.at(-1), df = b.total - a.total; d = `${df >= 0 ? '+' : '−'}${usd0(Math.abs(df))}${state.mode === 'range' ? ' over these months' : ` in ${state.mode === 'month' ? mName(state.month) : state.year} (shaded)`}` }
+  if (df !== null) { d = `${df >= 0 ? '+' : '−'}${usd0(Math.abs(df))}${state.mode === 'range' ? ' over these months' : ` in ${state.mode === 'month' ? mName(state.month) : state.year} (shaded)`}` }
   else d = 'No balance history for this period.'
   return `<div class="nwbig" id="nwval">${usd0(pts.at(-1).total)}</div><div class="nwd" id="nwlbl">${d}</div><div class="nwad" id="nwad">${nwSplit(pts.at(-1))}</div>
    ${pts.length > 1 ? `<button class="nwc" data-act="go" data-v="accounts" aria-label="Net worth trend since ${dShort(pts[0].date)}. Open accounts." id="nwc"></button>` : ''}
