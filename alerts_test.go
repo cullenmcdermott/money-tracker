@@ -181,19 +181,25 @@ func TestSpendingPace(t *testing.T) {
 	add("Dining", "2026-09-03", 25000)
 	add("Dining", "2026-09-09", 25000)
 	add("", "2026-09-09", 90000)
-	got := detectPace(txs, d("2026-09-12"))
+	got := detectPace(txs, nil, d("2026-09-12"))
 	if len(got) != 1 || got[0].key != "2026-09:Dining" || got[0].reasons[0] != "Spending so far is over 50% above the usual by this day of the month" {
 		t.Errorf("pace on the 12th = %+v", got)
 	}
-	if soFar, byNow, usual := paceStats(txs, "Dining", d("2026-09-12")); soFar != 50000 || byNow != 30000 || usual != 60000 {
+	if soFar, byNow, usual := paceStats(txs, nil, "Dining", d("2026-09-12")); soFar != 50000 || byNow != 30000 || usual != 60000 {
 		t.Errorf("paceStats = %d, %d, %d", soFar, byNow, usual)
 	}
-	if got := detectPace(txs, d("2026-09-04")); len(got) != 0 {
+	if got := detectPace(txs, nil, d("2026-09-04")); len(got) != 0 {
 		t.Errorf("pace on the 4th = %+v", got)
+	}
+	// A refund nets off the charges (its amount is negative), so the same spending with the big dinner
+	// returned is no longer overspending.
+	refund := alertTx{id: "r1", category: "Dining", date: d("2026-09-10"), amount: -20000}
+	if got := detectPace(txs, []alertTx{refund}, d("2026-09-12")); len(got) != 0 {
+		t.Errorf("pace with a refund = %+v", got)
 	}
 	// More spending later in the month keeps the same key, so a dismissed alert stays dismissed.
 	add("Dining", "2026-09-18", 40000)
-	if got := detectPace(txs, d("2026-09-20")); len(got) != 1 || got[0].key != "2026-09:Dining" {
+	if got := detectPace(txs, nil, d("2026-09-20")); len(got) != 1 || got[0].key != "2026-09:Dining" {
 		t.Errorf("pace on the 20th = %+v", got)
 	}
 }

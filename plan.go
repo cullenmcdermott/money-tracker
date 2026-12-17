@@ -308,7 +308,7 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 			return b, err
 		}
 		b.Paired = yearly(moved)
-		rows, err := a.db.QueryContext(ctx, `SELECT id,account_id,amount,date::text,COALESCE(NULLIF(merchant,''),name),name FROM cashflow WHERE date>=$1 AND date<$2`, from, to)
+		rows, err := a.db.QueryContext(ctx, `SELECT id,account_id,amount,date::text,COALESCE(NULLIF(merchant,''),name),name,refund FROM cashflow WHERE date>=$1 AND date<$2`, from, to)
 		if err != nil {
 			return b, err
 		}
@@ -316,13 +316,14 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		for rows.Next() {
 			var id, acct, date, name, raw string
 			var amount int64
-			if err := rows.Scan(&id, &acct, &amount, &date, &name, &raw); err != nil {
+			var refund bool
+			if err := rows.Scan(&id, &acct, &amount, &date, &name, &raw, &refund); err != nil {
 				rows.Close()
 				return b, err
 			}
 			switch {
 			case paired[id]:
-			case amount < 0:
+			case amount < 0 || refund: // a refund is money out coming back in: it lowers spending, and is not income
 				out -= amount
 			case interestName.MatchString(name) || interestName.MatchString(raw): // "Interest Paid" from a merchant named for the bank
 				if interest[acct] == nil {

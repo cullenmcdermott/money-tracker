@@ -141,9 +141,9 @@ func alone(txs []alertTx, t alertTx, st string) bool {
 
 // detectPace flags categories where spending so far this month is at least 25% (and alertPaceOver) above the
 // average through the same day of the last 3 months. Comparing the same days, not projecting a daily rate, keeps
-// bills that post early in the month from looking like overspending. The key holds only month and category, so a
-// rising total never reopens a dismissed alert.
-func detectPace(txs []alertTx, today time.Time) []alertCandidate {
+// bills that post early in the month from looking like overspending. Refunds net against the charges. The key holds
+// only month and category, so a rising total never reopens a dismissed alert.
+func detectPace(txs, refunds []alertTx, today time.Time) []alertCandidate {
 	if today.Day() < alertPaceDay {
 		return nil
 	}
@@ -156,7 +156,7 @@ func detectPace(txs []alertTx, today time.Time) []alertCandidate {
 		if !ok {
 			continue
 		}
-		reason, ok := paceRule(paceStats(txs, cat, today))
+		reason, ok := paceRule(paceStats(txs, refunds, cat, today))
 		if !ok {
 			continue
 		}
@@ -181,10 +181,10 @@ func paceRule(soFar, byNow, usual int64) (string, bool) {
 }
 
 // paceStats is one category's spending in day's month through day, the 3 months before's average through the same
-// day of the month, and their average for the whole month.
-func paceStats(txs []alertTx, cat string, day time.Time) (soFar, byNow, usual int64) {
+// day of the month, and their average for the whole month. A refund's amount is negative, so it nets off the charges.
+func paceStats(txs, refunds []alertTx, cat string, day time.Time) (soFar, byNow, usual int64) {
 	start := firstOfMonth(day)
-	for _, t := range txs {
+	for _, t := range slices.Concat(txs, refunds) {
 		if t.category != cat || t.date.Before(start.AddDate(0, -3, 0)) || t.date.After(day) {
 			continue
 		}
@@ -225,7 +225,7 @@ func ago(d time.Duration) string {
 // detectAlerts runs every detector and inserts new candidates. Existing (kind,key) rows are left alone, so
 // re-runs are idempotent and dismissals stick.
 func (a *app) detectAlerts(ctx context.Context, today time.Time) error {
-	txs, err := a.alertTxs(ctx)
+	txs, refunds, err := a.alertTxs(ctx)
 	if err != nil {
 		return err
 	}
@@ -245,7 +245,7 @@ func (a *app) detectAlerts(ctx context.Context, today time.Time) error {
 	if err := scanEach(ctx, a, `SELECT merchant_key,'' FROM merchant_locations WHERE base`, func(k, _ string) error { bases[k] = true; return nil }); err != nil {
 		return err
 	}
-	for _, c := range append(detectChargeAlerts(txs, first, bases, today), detectPace(txs, today)...) {
+	for _, c := range append(detectChargeAlerts(txs, first, bases, today), detectPace(txs, refunds, today)...) {
 		reasons, _ := json.Marshal(c.reasons)
 		if _, err := a.db.ExecContext(ctx, `INSERT INTO alerts(kind,key,transaction_id,related_transaction_id,reasons) VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5) ON CONFLICT(kind,key) DO NOTHING`,
 			c.kind, c.key, c.tx, c.related, reasons); err != nil {
@@ -392,27 +392,31 @@ func (a *app) jevTriage(ctx context.Context, home string) error {
 	return nil
 }
 
-// alertTxs is every cash-flow outflow, oldest first.
-func (a *app) alertTxs(ctx context.Context) ([]alertTx, error) {
+// alertTxs is every cash-flow outflow and every refund in a spending category, oldest first. A refund's amount is
+// negative, so it nets against the charges when the pace path sums a category's spending.
+func (a *app) alertTxs(ctx context.Context) (txs, refunds []alertTx, err error) {
 	rows, err := a.db.QueryContext(ctx, `SELECT c.id,c.account_id,COALESCE(mr.root,c.merchant_key),COALESCE(mr.display_name,NULLIF(c.merchant,''),c.name),c.name,c.date,-c.amount,c.effective_category
-		FROM cashflow c LEFT JOIN merchant_roots mr ON mr.key=c.merchant_key WHERE c.amount<0 ORDER BY c.date,c.id`)
+		FROM cashflow c LEFT JOIN merchant_roots mr ON mr.key=c.merchant_key WHERE c.amount<0 OR c.refund ORDER BY c.date,c.id`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var txs []alertTx
 	for rows.Next() {
 		var t alertTx
 		var d string
 		if err := rows.Scan(&t.id, &t.account, &t.merchant, &t.name, &t.desc, &d, &t.amount, &t.category); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if t.date, err = time.Parse(time.DateOnly, d); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		txs = append(txs, t)
+		if t.amount < 0 {
+			refunds = append(refunds, t)
+		} else {
+			txs = append(txs, t)
+		}
 	}
-	return txs, rows.Err()
+	return txs, refunds, rows.Err()
 }
 
 // scanEach runs a two-column text query and calls fn per row.
@@ -514,12 +518,12 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 	out = mergeAlerts(out)
 	// A pace alert speaks only for the month it was raised in, and only while the recomputed figures still meet
 	// the rule, worded from those figures.
-	var txs []alertTx
+	var txs, refunds []alertTx
 	open := out[:0]
 	for _, v := range out {
 		if v.Kind == "pace" {
 			if txs == nil {
-				if txs, err = a.alertTxs(ctx); err != nil {
+				if txs, refunds, err = a.alertTxs(ctx); err != nil {
 					return nil, err
 				}
 			}
@@ -527,7 +531,7 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 			if month.Before(firstOfMonth(today)) {
 				continue
 			}
-			soFar, byNow, usual := paceStats(txs, v.Category, today)
+			soFar, byNow, usual := paceStats(txs, refunds, v.Category, today)
 			reason, ok := paceRule(soFar, byNow, usual)
 			if !ok {
 				continue
