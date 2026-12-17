@@ -98,6 +98,10 @@ claude mcp add money -- money-tracker mcp https://money.example.com
 
 The first call opens `<url>/mcp/login` in your browser and signs in as usual. The app then sends a token back to the MCP server on `127.0.0.1`. The token works only for `GET` of the documented API paths and expires with the browser session it came from. It is cached in your user config directory (`money-tracker/mcp-token.json`), but deleting that file only signs out that machine: the token itself stays valid until it expires or `SESSION_SECRET` changes. Against `just dev` (sign-in off), no sign-in is needed.
 
+### Serve it over HTTP for a chat gateway
+
+Set `MCP_ADDR` (e.g. `:8081`) and the app also listens there with the MCP server over streamable HTTP: `POST /mcp` only, no browser session. This port has **no sign-in of its own** — the gateway authenticates the owner and a network policy keeps everyone else out — so `MCP_TOKEN` is required and the app refuses to start `MCP_ADDR` without it; every request must carry `Authorization: Bearer <MCP_TOKEN>` (compared in constant time). `MCP_ORIGIN` (comma-separated) optionally allows the gateway's `Origin` header; without it, any request with an `Origin` header is refused. Reads are read-only, like the stdio server: the same documented API paths and the same size cap. The main port never serves `/mcp`.
+
 ## Alerts
 
 After each sync the app looks for charges worth a second look, using only your own history. Nothing is sent outside the app; open alerts show as one line on the Overview and in full under Transactions → Alerts.

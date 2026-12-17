@@ -571,6 +571,26 @@ func main() {
 	if addr := os.Getenv("DEBUG_ADDR"); addr != "" {
 		go func() { slog.Error("debug server", "err", http.ListenAndServe(addr, nil)) }()
 	}
+	// Opt-in MCP over streamable HTTP for a chat gateway (off unless MCP_ADDR is set; MCP_TOKEN is required).
+	// This listener has no sign-in of its own: the gateway authenticates the owner, a network policy keeps the rest out.
+	mcpSrv, err := mcpHTTPServer(a)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if mcpSrv != nil {
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = mcpSrv.Shutdown(shutdownCtx)
+		}()
+		log.Printf("mcp: listening on %s", mcpSrv.Addr)
+		go func() {
+			if err := mcpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("mcp server", "err", err)
+			}
+		}()
+	}
 	server := &http.Server{Addr: env("ADDR", ":8080"), Handler: tracedHandler(logRequests(security(mustAuth(ctx, a.routes())))),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 		// POST /api/sync runs every item sync inline (30s per upstream request, several windows per item).
