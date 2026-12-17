@@ -40,6 +40,8 @@ func mcpHTTPServer(a *app) (*http.Server, error) {
 		Handler:           mcpHTTPHandler(a.routes(), token, csvSet(os.Getenv("MCP_ORIGIN"), false)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		WriteTimeout:      30 * time.Second, // GETs answered in process; no /api/sync-style long writes here
 	}, nil
 }
 
@@ -91,7 +93,8 @@ func inProcessFetch(routes http.Handler) func(*http.Request) (*http.Response, er
 		rec := &memResponse{}
 		routes.ServeHTTP(rec, req)
 		return &http.Response{
-			StatusCode: rec.status, Header: rec.header, ContentLength: int64(len(rec.body)),
+			StatusCode: rec.status, Status: fmt.Sprintf("%d %s", rec.status, http.StatusText(rec.status)),
+			Header: rec.header, ContentLength: int64(len(rec.body)),
 			Body: io.NopCloser(bytes.NewReader(rec.body)),
 		}, nil
 	}

@@ -10,6 +10,7 @@ import (
 	"log"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // served only on DEBUG_ADDR, never on the app mux
 	"os"
@@ -584,9 +585,14 @@ func main() {
 			defer cancel()
 			_ = mcpSrv.Shutdown(shutdownCtx)
 		}()
-		log.Printf("mcp: listening on %s", mcpSrv.Addr)
 		go func() {
-			if err := mcpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			ln, err := net.Listen("tcp", mcpSrv.Addr)
+			if err != nil {
+				slog.Error("mcp server", "err", err)
+				return
+			}
+			log.Printf("mcp: listening on %s", mcpSrv.Addr)
+			if err := mcpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				slog.Error("mcp server", "err", err)
 			}
 		}()
