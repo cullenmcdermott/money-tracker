@@ -296,6 +296,7 @@ type simplefinAccount struct {
 	Currency         string                 `json:"currency"`
 	Balance          string                 `json:"balance"`
 	AvailableBalance *string                `json:"available-balance"`
+	BalanceDate      int64                  `json:"balance-date"` // Unix seconds when the balance was last updated; missing or zero means unknown
 	Transactions     []simplefinTransaction `json:"transactions"`
 	Holdings         []json.RawMessage      `json:"holdings"` // not in the protocol, but Bridge sends it for some brokerages
 }
@@ -522,6 +523,13 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 				available = nil
 			}
 		}
+		// balance-date is the day the institution last updated the balance; a missing, zero or future value is unknown.
+		var balanceDate any
+		if account.BalanceDate > 0 {
+			if d := time.Unix(account.BalanceDate, 0).UTC(); !d.After(now) {
+				balanceDate = d.Format("2006-01-02")
+			}
+		}
 		institution := account.Org.Name
 		if institution == "" {
 			institution = connections[account.ConnectionID]
@@ -536,9 +544,9 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			cents = current
 		}
 		guess, confident := guessAccountType(institution, account.Name, cents)
-		_, err = dbtx.ExecContext(ctx, `INSERT INTO accounts(id,item_id,institution,name,current,available,currency,guessed_type,guess_confident) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT(id) DO UPDATE SET institution=COALESCE(NULLIF(excluded.institution,''),accounts.institution),name=excluded.name,current=excluded.current,available=excluded.available,currency=excluded.currency,guessed_type=`+guessedTypeSQL("excluded.name", "excluded.guessed_type", "excluded.guess_confident")+`,guess_confident=excluded.guess_confident OR `+jevKept("excluded.name", "excluded.guess_confident"),
-			accountID, itemID, institution, account.Name, balance, available, currency, guess, confident)
+		_, err = dbtx.ExecContext(ctx, `INSERT INTO accounts(id,item_id,institution,name,current,available,currency,guessed_type,guess_confident,balance_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT(id) DO UPDATE SET institution=COALESCE(NULLIF(excluded.institution,''),accounts.institution),name=excluded.name,current=excluded.current,available=excluded.available,currency=excluded.currency,balance_date=excluded.balance_date,guessed_type=`+guessedTypeSQL("excluded.name", "excluded.guessed_type", "excluded.guess_confident")+`,guess_confident=excluded.guess_confident OR `+jevKept("excluded.name", "excluded.guess_confident"),
+			accountID, itemID, institution, account.Name, balance, available, currency, guess, confident, balanceDate)
 		if err != nil {
 			return "", err
 		}

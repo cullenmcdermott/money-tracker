@@ -589,3 +589,102 @@ func TestPendingBrokerageRowSettles(t *testing.T) {
 		t.Errorf("aged-out row in investment_activity: %d, %v; want 1", staleCount, err)
 	}
 }
+
+func TestBalanceDate(t *testing.T) {
+	now := time.Now().UTC()
+	// One account per balance-date case: yesterday, ten days ago, absent, and a future day.
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[{"id":"fresh","name":"Fresh Checking","currency":"USD","balance":"10.00","balance-date":%d},{"id":"old","name":"Old Checking","currency":"USD","balance":"20.00","balance-date":%d},{"id":"missing","name":"Missing Checking","currency":"USD","balance":"30.00"},{"id":"future","name":"Future Checking","currency":"USD","balance":"40.00","balance-date":%d}]}`,
+			now.Add(-24*time.Hour).Unix(), now.Add(-10*24*time.Hour).Unix(), now.Add(24*time.Hour).Unix())
+	}))
+	defer server.Close()
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := app{db: db, simplefin: simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin"}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
+	if response.Code != 200 {
+		t.Fatalf("sync: HTTP %d %s", response.Code, response.Body.String())
+	}
+	today := now.Truncate(24 * time.Hour).Format("2006-01-02")
+	wantDate := map[string]any{
+		"sf:fresh":   now.Add(-24 * time.Hour).UTC().Format("2006-01-02"),
+		"sf:old":     now.Add(-10 * 24 * time.Hour).UTC().Format("2006-01-02"),
+		"sf:missing": nil, // no balance-date sent
+		"sf:future":  nil, // a future date is unknown
+	}
+	rows, err := db.Query(`SELECT id,balance_date FROM accounts ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var bd sql.NullString
+		if err := rows.Scan(&id, &bd); err != nil {
+			t.Fatal(err)
+		}
+		var got any
+		if bd.Valid {
+			got = bd.String
+		}
+		if got != wantDate[id] {
+			t.Errorf("accounts.balance_date for %s = %v, want %v", id, got, wantDate[id])
+		}
+	}
+	rows.Close()
+	// balances rows keep today's date and the synced amount, as before the balance-date column.
+	wantBalance := map[string]int64{"sf:fresh": 1000, "sf:future": 4000, "sf:missing": 3000, "sf:old": 2000}
+	brows, err := db.Query(`SELECT account_id,date,current FROM balances ORDER BY account_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for brows.Next() {
+		var id, date string
+		var cents int64
+		if err := brows.Scan(&id, &date, &cents); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if date != today || cents != wantBalance[id] {
+			t.Errorf("balances for %s = (%s, %d), want (%s, %d)", id, date, cents, today, wantBalance[id])
+		}
+	}
+	brows.Close()
+	if n != len(wantBalance) {
+		t.Errorf("balances rows = %d, want %d", n, len(wantBalance))
+	}
+	// GET /api/accounts returns the date, null when unknown. An account imported from a file has no
+	// balance date (like the missing one above), so it also comes back null and gets no UI note.
+	_, err = db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:fileimport','simplefin','File Import Checking','depository')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []struct {
+		ID          string  `json:"id"`
+		BalanceDate *string `json:"balance_date"`
+	}
+	a.call(t, "GET", "/api/accounts", nil, 200, &list)
+	got := map[string]*string{}
+	for _, acct := range list {
+		got[acct.ID] = acct.BalanceDate
+	}
+	for id, want := range wantDate {
+		var wantStr *string
+		if s, ok := want.(string); ok {
+			wantStr = &s
+		}
+		if (got[id] == nil) != (wantStr == nil) || (wantStr != nil && *got[id] != *wantStr) {
+			t.Errorf("GET /api/accounts balance_date for %s = %v, want %v", id, got[id], want)
+		}
+	}
+	if s, ok := got["sf:fileimport"]; !ok || s != nil {
+		t.Errorf("GET /api/accounts balance_date for sf:fileimport = %v, want null", got["sf:fileimport"])
+	}
+}
