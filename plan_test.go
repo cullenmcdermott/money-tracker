@@ -232,7 +232,7 @@ func planCase(retire int, accounts ...projAccount) planInputs {
 func TestProjectByHand(t *testing.T) {
 	// Born 1980, so 46 in 2026; retires at 47; the plan ends at 48: three years.
 	in := planCase(47, projAccount{ID: "cash", Bucket: "cash", Balance: 800000, PenaltyFreeAge: 59.5},
-		projAccount{ID: "k", Bucket: "pretax", Balance: 10000000, Growth: 5, Contribution: 600000, PenaltyFreeAge: 59.5})
+		projAccount{ID: "k", Bucket: "pretax", Balance: 10000000, Growth: 5, Contribution: 600000, FromData: 600000, PenaltyFreeAge: 59.5})
 	in.EndAge, in.Income, in.Spending = 48, 500000, 400000
 	years, runOut := project(in)
 	want := []planYear{
@@ -345,6 +345,50 @@ func TestRothEarlyPenalty(t *testing.T) {
 	// 24,000 / (1 − 10%) = 26,666.67 taken, 2,666.67 penalty.
 	if y, _ := project(in); y[0].Withdrawn != 2666667 || y[0].Taxes != 266667 {
 		t.Errorf("Roth before 59½: %+v", y[0])
+	}
+}
+
+// A what-if contribution above the account's own data figure is new money on top of the surplus: the excess
+// comes out of the year's surplus, so the same pay isn't saved twice.
+func TestWhatIfContributionFromSurplus(t *testing.T) {
+	// Born 1980, working through 2027: $10,000 a month of pay, $7,500 of spending, $6,000 a year contributed
+	// from the data into a 401(k).
+	in := planCase(65, projAccount{ID: "k", Bucket: "pretax", Growth: 6, Contribution: 600000, FromData: 600000, PenaltyFreeAge: 59.5})
+	in.EndAge, in.Income, in.Spending, in.ExtraGrowth = 47, 1000000, 750000, 2
+	years, _ := project(in)
+	// No what-if: the $3,000 surplus grows in extra savings and the $6,000 contribution grows in the 401(k).
+	if years[0].Contributions != 600000 || years[0].Assets != 3000000+30000+600000+18000 {
+		t.Errorf("no what-if: %+v", years[0])
+	}
+	// A what-if of $16,000: the $10,000 above the data's $6,000 comes out of the $3,000 surplus, leaving $2,000
+	// for extra savings; the 401(k) grows on the whole $16,000.
+	in.Accounts[0].Contribution = 1600000
+	years, _ = project(in)
+	if years[0].Contributions != 1600000 {
+		t.Errorf("contributions = %d, want 1,600,000", years[0].Contributions)
+	}
+	if years[0].Assets != 2000000+20000+1600000+48000 {
+		t.Errorf("what-if: %+v", years[0])
+	}
+}
+
+// A single year with a small shortfall is a temporary gap, not "Runs out": run_out comes only when the money
+// does not recover and every year from an age on is short.
+func TestTemporaryShortfall(t *testing.T) {
+	// Born 1980, retired at 46: $15,000 a year of spending from $40,000 of cash, and Social Security of
+	// $50,000 a month from 49. The cash runs out partway through 48, $5,000 short that year; the Social
+	// Security covers 49, so the plan recovers.
+	in := planCase(46, projAccount{ID: "c", Bucket: "cash", Balance: 4000000})
+	in.EndAge, in.Spending, in.SSAge, in.SSMonthly = 49, 125000, 49, 5000000
+	years, runOut := project(in)
+	if runOut != 0 || years[2].Shortfall != 500000 || years[3].Shortfall != 0 {
+		t.Errorf("run out %d; gap year %+v, last year %+v", runOut, years[2], years[3])
+	}
+	// Without the Social Security the gap never closes: the money is out from 48 on.
+	in.SSAge = 200
+	years, runOut = project(in)
+	if runOut != 48 || years[2].Shortfall == 0 || years[3].Shortfall == 0 || years[3].Assets != 0 {
+		t.Errorf("run out %d; %+v, %+v", runOut, years[2], years[3])
 	}
 }
 
