@@ -6,6 +6,20 @@ Flag charges worth a second look using the owner's own transaction history, and 
 
 ## Requirements
 
+### Requirement: Configured home state
+
+When `JEV_HOME_LOCATION` names a US state at its end (full name or 2-letter code, any case, e.g. `Denver, Colorado` or `Denver, CO`), that state is home for away detection, merchant-place questions and alert triage, Jev or no Jev. When it is unset or names no state, home is guessed from the charges, and the guess is only used when at least 5 charges in the last 90 days name that state; otherwise home is unknown and the away detector is off. An away alert says "home is" for the configured state and "home looks like" for a guess.
+
+#### Scenario: The configured state overrides the guess
+
+- **WHEN** `JEV_HOME_LOCATION` is set to `Denver, CO` and most located charges are in another state
+- **THEN** charges outside Colorado are the away alerts
+
+#### Scenario: A guess with too few charges
+
+- **WHEN** `JEV_HOME_LOCATION` names no state and fewer than 5 charges in the last 90 days name any one state
+- **THEN** home is unknown and no away alert fires
+
 ### Requirement: Every open alert is listed and counted
 
 An alert stays in the API response, the alert list, the alert count and the Overview line until the owner marks it fine, regardless of any Jev verdict on it.
