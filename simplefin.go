@@ -138,6 +138,9 @@ func (a *app) syncSimplefin(ctx context.Context) (err error) {
 		if err := a.fundLookups(ctx); err != nil {
 			log.Printf("sec: %v", err) // best effort: held funds stay unclassified
 		}
+		if err := a.snapshotPlan(ctx); err != nil {
+			log.Printf("plan snapshot: %v", err) // best effort: this month just goes unrecorded
+		}
 	}
 	return err
 }
