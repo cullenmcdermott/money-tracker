@@ -109,7 +109,7 @@ After each sync the app looks for charges worth a second look, using only your o
 - **Away from home:** a charge whose description ends in a state other than your usual one, with no other charges there within 3 days. It waits 2 days for others to post first.
 - **Spending running high:** from the 7th of the month, a category's month to date is at least 1.25× the same days of the last 3 months, and $100 more.
 
-Only charges from the last 14 days are checked, and new-merchant, amount and test-charge alerts wait until an account has 60 days of history. **Looks fine** removes one for good (for an away alert, it also remembers that merchant as based elsewhere); **Undo** brings it back. With Jev on, each charge alert also gets a verdict (normal, unusual or suspicious), and confident "normal" ones are listed apart.
+Only charges from the last 14 days are checked, and new-merchant, amount and test-charge alerts wait until an account has 60 days of history. **Looks fine** removes one for good (for an away alert, it also remembers that merchant as based elsewhere); **Undo** brings it back. With Jev on, each charge alert also gets a verdict (normal, unusual or suspicious). Nothing is hidden: alerts Jev called normal stay listed and counted, after the others and newest first, and the Overview line names one Jev did not call normal when there is one.
 
 ## Smart suggestions (Jev, optional)
 
