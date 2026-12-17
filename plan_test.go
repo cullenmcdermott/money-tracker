@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -611,5 +615,121 @@ func TestPlanPaired(t *testing.T) {
 	}
 	if !p["o1"] || !p["i1"] || !p["o2"] || !p["i2"] || p["refund"] || moved != 50000+2*9900 {
 		t.Errorf("pairs = %v, moved %d", p, moved)
+	}
+}
+
+// TestPlanSnapshots: a successful sync saves the Plan's projection once a month. Two syncs in one month keep one
+// row and a changed plan doesn't touch it; the next month adds a row; a plan that can't be projected stores
+// nothing without failing the sync; backup and restore carry the table.
+func TestPlanSnapshots(t *testing.T) {
+	t.Setenv("BACKUP_DIR", filepath.Join(t.TempDir(), "backups"))
+	a, today := planApp(t)
+	db := a.db
+	cur := today
+	a.now = func() time.Time { return cur }
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"accounts":[]}`)
+	}))
+	defer server.Close()
+	a.simplefin = simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin", progress: &syncProgress{}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
+		if rec.Code != 200 {
+			t.Fatalf("sync: HTTP %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rows := func() []string {
+		t.Helper()
+		out := []string{}
+		rw, err := db.Query(`SELECT month||'|'||doc FROM plan_snapshots ORDER BY month`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rw.Close()
+		for rw.Next() {
+			var s string
+			if err := rw.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, s)
+		}
+		if err := rw.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// No birth year: the plan can't be projected, so a sync stores nothing but still succeeds.
+	if _, err := db.Exec(`INSERT INTO plan(id,doc) VALUES(1,'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if got := rows(); len(got) != 0 {
+		t.Fatalf("rows after unprojectable plan = %v, want none", got)
+	}
+	if _, err := db.Exec(`UPDATE plan SET doc='{"birth_year":1985,"retire_age":60,"spending_monthly":300000}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	sync() // the second sync in the month must not touch the row
+	one := rows()
+	if len(one) != 1 || !strings.HasPrefix(one[0], "2026-09|") {
+		t.Fatalf("rows after two syncs = %v, want one for 2026-09", one)
+	}
+	// A plan changed mid-month doesn't change the stored row.
+	if _, err := db.Exec(`UPDATE plan SET doc='{"birth_year":1985,"retire_age":62}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if got := rows(); !reflect.DeepEqual(got, one) {
+		t.Fatalf("rows after changing the plan = %v, want %v", got, one)
+	}
+	// The next month adds its own row.
+	cur = today.AddDate(0, 1, 0)
+	sync()
+	if got := rows(); len(got) != 2 || !strings.HasPrefix(got[1], "2026-10|") {
+		t.Fatalf("rows after the next month = %v, want two", got)
+	}
+	// The snapshot holds the yearly path GET /api/plan shows, without the market simulation.
+	var raw []byte
+	if err := db.QueryRow(`SELECT years FROM plan_snapshots WHERE month='2026-09'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var years []planYear
+	if err := json.Unmarshal(raw, &years); err != nil {
+		t.Fatal(err)
+	}
+	if len(years) == 0 || years[0].Year != 2026 {
+		t.Fatalf("stored years = %+v", years)
+	}
+	// Backup and restore keep the table.
+	path := makeBackup(t, db)
+	dst, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := restoreLocked(context.Background(), dst, path); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	rw, err := dst.Query(`SELECT month FROM plan_snapshots ORDER BY month`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rw.Next() {
+		var m string
+		if err := rw.Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, m)
+	}
+	rw.Close()
+	if want := []string{"2026-09", "2026-10"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored months = %v, want %v", got, want)
 	}
 }
