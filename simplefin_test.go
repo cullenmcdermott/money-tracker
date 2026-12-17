@@ -253,6 +253,33 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	}
 }
 
+// A sync that runs late in the evening stores the balance under the owner's local day, not the next
+// day that has already begun in UTC (the image ships no zone data, so TZ relies on the embedded time/tzdata).
+func TestBalanceDateIsLocal(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("no zone data: %v", err)
+	}
+	now := time.Date(2026, 9, 30, 23, 30, 0, 0, loc) // already 2026-10-01 in UTC
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
+	})
+	a.simplefin.now = func() time.Time { return now }
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var date string
+	if err := db.QueryRow(`SELECT date FROM balances WHERE account_id='sf:checking'`).Scan(&date); err != nil {
+		t.Fatal(err)
+	}
+	if date != "2026-09-30" || date == now.UTC().Format("2006-01-02") {
+		t.Errorf("balance date = %q; want the owner's local day 2026-09-30, not the UTC day", date)
+	}
+}
+
 // A normal daily sync is still one accounts request: 44 days back to the last sync plus the day added at
 // the end is a single 45-day window, so the request budget does not change. A sync that runs more than a
 // day late still makes one request too; the next sync reads the short gap after its window.

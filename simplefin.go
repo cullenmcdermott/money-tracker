@@ -334,12 +334,20 @@ func spendSimplefinRequest(ctx context.Context, db *sql.DB) error {
 	return err
 }
 
+// localDay returns t at midnight in its own zone: the owner's calendar day.
+func localDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
 func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, accessURL string) (string, error) {
-	now := time.Now().UTC()
+	now := time.Now()
 	if s.now != nil {
-		now = s.now().UTC()
+		now = s.now()
 	}
-	today := now.Truncate(24 * time.Hour)
+	// Calendar dates (today's balance and holdings snapshot) are the owner's local day, so a sync that runs
+	// after local midnight does not stamp tomorrow's date. Bank transaction dates from SimpleFIN stay in UTC:
+	// they carry no local time.
+	today := localDay(now)
 	end := now.Add(24 * time.Hour)
 	floor := now.Add(-89 * 24 * time.Hour)
 	// After the first sync, only re-read 44 days before the last one (pending charges post late, and an institution
@@ -384,7 +392,7 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 	// start is not midnight its own day is only half covered, and a pending row posted before then would be
 	// deleted without ever being asked for again (the floor's time of day is not midnight).
 	deleteFrom := start
-	if day := deleteFrom.Truncate(24 * time.Hour); !day.Equal(deleteFrom) {
+	if day := localDay(deleteFrom); !day.Equal(deleteFrom) {
 		deleteFrom = day.AddDate(0, 0, 1)
 	}
 	windowDate := deleteFrom.Format("2006-01-02")
