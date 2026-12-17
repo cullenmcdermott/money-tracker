@@ -434,6 +434,85 @@ func TestJevTriage(t *testing.T) {
 	}
 }
 
+// One charge can raise several alerts (new merchant and card testing); they merge into one entry holding every
+// reason and the most serious Jev verdict, and marking it fine dismisses them all.
+func TestAlertsMergedPerCharge(t *testing.T) {
+	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
+	a.jev = nil
+	a.addCharge(t, "card tester", "2026-09-13", "ZZ TEST", 300)
+	a.addCharge(t, "sofa", "2026-09-15", "FURNITURE CO", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	var stored int
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE transaction_id='sofa'`).Scan(&stored); err != nil || stored != 2 {
+		t.Fatalf("stored alerts for the charge = %d %v", stored, err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='unusual',jev_confidence=0.25 WHERE kind='new_merchant'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='suspicious',jev_confidence=0.5 WHERE kind='card_testing'`); err != nil {
+		t.Fatal(err)
+	}
+	all, err := a.openAlerts(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Tx == nil || all[0].Tx.ID != "sofa" {
+		t.Fatalf("merged alerts = %+v", all)
+	}
+	v := all[0]
+	if len(v.Reasons) != 2 || v.Jev != "suspicious" || v.JevConfidence != 0.5 || v.Related == nil || v.Related.ID != "card tester" {
+		t.Errorf("merged entry = %+v", v)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), map[string]any{}, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 0 {
+		t.Errorf("alerts still open after dismissing = %d %v", stored, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 0 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+	// Undo reopens every alert on the charge, not just the one asked about.
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 2 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	// Dismissing a group holding an away alert records the merchant's described place as its base, and undo
+	// forgets it again.
+	a.addCharge(t, "beach shop", "2026-09-14", "BEACH SHOP MIAMI FL", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 2 {
+		t.Fatalf("open after the beach charge = %+v", all)
+	}
+	var beach alertView
+	for _, w := range all {
+		if w.Tx != nil && w.Tx.ID == "beach shop" {
+			beach = w
+		}
+	}
+	if beach.Tx == nil || len(beach.Reasons) != 3 {
+		t.Fatalf("beach shop entry = %+v", beach)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), map[string]any{}, 200, nil)
+	var base bool
+	if err := a.db.QueryRow(`SELECT base FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&base); err != nil || !base {
+		t.Errorf("location after dismissing the group = %v %v", base, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 1 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 5 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT count(*) FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("locations after undo = %d %v", n, err)
+	}
+}
+
 func TestAlertsAPI(t *testing.T) {
 	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
 	a.jev = nil

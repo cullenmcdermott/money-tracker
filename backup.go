@@ -180,8 +180,10 @@ func writeArchive(w io.Writer, m *backupManifest, data map[string][]byte) error 
 	return gz.Close()
 }
 
-// backupLocked writes one backup atomically (temp file, then rename) and prunes old ones. Caller holds bk.run.
-func backupLocked(ctx context.Context, db *sql.DB, suffix string) (name string, err error) {
+// backupLocked writes one backup atomically (temp file, then rename) and prunes old ones. keep is the number of
+// regular backups to keep (backupKeep()); keep <= 0 means keep everything, for the safety copy during a restore.
+// Caller holds bk.run.
+func backupLocked(ctx context.Context, db *sql.DB, suffix string, keep int) (name string, err error) {
 	defer func() {
 		bk.mu.Lock()
 		bk.lastErr = ""
@@ -218,7 +220,9 @@ func backupLocked(ctx context.Context, db *sql.DB, suffix string) (name string, 
 	if err = os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
 		return "", err
 	}
-	prune(dir, backupKeep())
+	if keep > 0 {
+		prune(dir, keep, "")
+	}
 	return name, nil
 }
 
@@ -226,7 +230,7 @@ func backupLocked(ctx context.Context, db *sql.DB, suffix string) (name string, 
 func runBackup(ctx context.Context, db *sql.DB) (string, error) {
 	bk.run.Lock()
 	defer bk.run.Unlock()
-	return backupLocked(ctx, db, "")
+	return backupLocked(ctx, db, "", backupKeep())
 }
 
 // backupFiles returns our backup names, newest first (the timestamp sorts lexically).
@@ -242,13 +246,34 @@ func backupFiles(dir string) []string {
 	return names
 }
 
-func prune(dir string, keep int) {
-	names := backupFiles(dir)
-	for i := keep; i < len(names); i++ {
-		if err := os.Remove(filepath.Join(dir, names[i])); err != nil {
-			log.Printf("backup prune: %v", err)
+// preRestoreKeep is how many "-pre-restore" safety copies are kept; they are pruned separately from the regular
+// backups so a restore's safety copy never evicts a regular backup, and never vice versa.
+const preRestoreKeep = 3
+
+// prune deletes all but the newest keep regular backups, and all but the newest preRestoreKeep safety copies.
+// skip is a file name (absolute or base) that is never deleted: the backup currently being restored.
+func prune(dir string, keep int, skip string) {
+	base := filepath.Base(skip)
+	cut := func(names []string, keep int) {
+		for i, n := range names {
+			if i < keep || n == skip || n == base {
+				continue
+			}
+			if err := os.Remove(filepath.Join(dir, n)); err != nil {
+				log.Printf("backup prune: %v", err)
+			}
 		}
 	}
+	var regular, safety []string
+	for _, n := range backupFiles(dir) {
+		if strings.Contains(n, "-pre-restore") {
+			safety = append(safety, n)
+		} else {
+			regular = append(regular, n)
+		}
+	}
+	cut(regular, keep)
+	cut(safety, preRestoreKeep)
 }
 
 // backupTime parses the UTC timestamp out of a backup file name.
@@ -289,7 +314,9 @@ func (a *app) backupLoop(ctx context.Context) {
 	}
 }
 
-// walkArchive streams the archive's entries in order. Reading a tar to EOF also verifies the gzip checksum.
+// walkArchive streams the archive's entries in order. A tar ends with two zero blocks before the gzip footer, so
+// after the tar ends we still read the gzip stream to its end: a truncated or corrupt tail fails here rather than
+// slipping through mid-restore.
 func walkArchive(path string, fn func(name string, r io.Reader) error) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -304,6 +331,11 @@ func walkArchive(path string, fn func(name string, r io.Reader) error) error {
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
+			// The tar is complete, but the gzip footer (CRC32 and size) comes after it: read the
+			// compressed stream to its end so a corrupt or truncated tail is caught here.
+			if _, err := io.Copy(io.Discard, gz); err != nil {
+				return fmt.Errorf("%w: %v", errInvalid, err)
+			}
 			return nil
 		}
 		if err != nil {
@@ -427,15 +459,18 @@ func restoreArchive(ctx context.Context, db *sql.DB, path string) (err error) {
 }
 
 // restoreLocked is the one restore path (API by name, API upload, CLI): validate, take a "-pre-restore" safety backup
-// (abort if that fails), then replace the data. Caller holds bk.run. Returns the safety backup's name.
+// (abort if that fails, then trim only the safety copies to the newest preRestoreKeep — regular backups stay at
+// BACKUP_KEEP and the file being restored is never pruned), then replace the data.
+// Caller holds bk.run. Returns the safety backup's name.
 func restoreLocked(ctx context.Context, db *sql.DB, path string) (string, error) {
 	if err := validateArchive(ctx, db, path); err != nil {
 		return "", err
 	}
-	safety, err := backupLocked(ctx, db, "-pre-restore")
+	safety, err := backupLocked(ctx, db, "-pre-restore", -1)
 	if err != nil {
 		return "", fmt.Errorf("safety backup failed, nothing was changed: %w", err)
 	}
+	prune(backupDir(), backupKeep(), path)
 	if err := restoreArchive(ctx, db, path); err != nil {
 		return safety, fmt.Errorf("restore failed, nothing was changed: %w", err)
 	}
@@ -512,7 +547,7 @@ func (a *app) backupRoutes(mux *http.ServeMux) {
 			return
 		}
 		defer bk.run.Unlock()
-		name, err := backupLocked(context.WithoutCancel(r.Context()), a.db, "")
+		name, err := backupLocked(context.WithoutCancel(r.Context()), a.db, "", backupKeep())
 		if err != nil {
 			fail(w, err)
 			return
