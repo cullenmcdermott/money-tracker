@@ -101,10 +101,10 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 	}
 	sorted := slices.Clone(amts)
 	slices.Sort(sorted)
-	typical := sorted[len(sorted)/2]
+	history := sorted[len(sorted)/2] // the median over all history decides whether it repeats at all
 	near := 0
 	for _, a := range amts {
-		if math.Abs(float64(a-typical)) <= 0.3*float64(typical) {
+		if math.Abs(float64(a-history)) <= 0.3*float64(history) {
 			near++
 		}
 	}
@@ -118,6 +118,17 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 		return recurring{}, false
 	}
 	last := cs[len(cs)-1]
+	// After a price change, the median over all history keeps the old price until half the charges are at the
+	// new one, so Typical and Monthly follow the last 3 charges instead (yearly prices drift, latest only).
+	recent := slices.Clone(amts)
+	if len(recent) > 3 {
+		recent = recent[len(recent)-3:]
+	}
+	slices.Sort(recent)
+	typical := recent[len(recent)/2]
+	if c.lo >= 350 {
+		typical = last.amount
+	}
 	period := (c.lo + c.hi) / 2
 	next := last.date.AddDate(0, 0, period)
 	minCount := 3
