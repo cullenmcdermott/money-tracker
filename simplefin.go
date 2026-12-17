@@ -133,6 +133,7 @@ func (a *app) syncSimplefin(ctx context.Context) (err error) {
 			a.simplefin.progress.set("Suggesting account types", 0, 0)
 		}
 		a.jevAccountTypes(ctx) // best effort: failures are logged and never fail the sync
+		a.jevMerchants(ctx)    // ditto, for uncategorized merchants with no saved Jev answer
 		a.simplefin.progress.set("Checking for charges worth a look", 0, 0)
 		a.alertsAfterSync(ctx) // best effort too
 		if err := a.fundLookups(ctx); err != nil {

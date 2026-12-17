@@ -76,12 +76,13 @@ type SuggestionSource interface {
 
 // suggestionSources is the seam: sources are consulted in order, and each merchant takes the first
 // source that answers, so Jev (only when JEV_API_KEY is set) sees just what the local sources could not.
+// Jev contributes its saved answers only: reading suggestions never asks it or writes (see jevSaved).
 // A remote source sends only MerchantSample data and returns an error on failure (the caller logs it
 // and falls through to the next source).
 func (a *app) suggestionSources() []SuggestionSource {
 	sources := []SuggestionSource{historySource{a.db}, keywordSource{}}
 	if a.jev != nil {
-		sources = append(sources, jevSource{a.jev, a.db})
+		sources = append(sources, jevSaved{jevSource{a.jev, a.db}})
 	}
 	return sources
 }
@@ -317,30 +318,31 @@ func (a *app) suggestionRoutes(mux *http.ServeMux) {
 			apiError(w, err)
 			return
 		}
-		suggestions := a.suggest(r.Context(), samples)
+		suggestions := a.suggest(r.Context(), samples) // read-only: history, keywords and saved Jev answers, never an ask
 		result := make([]map[string]any, 0)
 		for _, s := range samples { // already ordered by uncategorized count
 			g, ok := suggestions[s.Key]
 			if !ok {
 				continue
 			}
-			item := map[string]any{"merchant": s.Key, "display_name": s.Display, "uncategorized_count": s.Count, "uncategorized_total": s.Total,
-				"category": g.Category, "source": g.Source, "confidence": g.Confidence, "reason": g.Reason}
-			if len(g.Probabilities) > 0 {
-				item["probabilities"] = g.Probabilities
-			}
-			result = append(result, item)
+			result = append(result, map[string]any{"merchant": s.Key, "display_name": s.Display, "uncategorized_count": s.Count, "uncategorized_total": s.Total,
+				"category": g.Category, "source": g.Source, "confidence": g.Confidence, "reason": g.Reason})
 		}
 		jsonResponse(w, 200, result)
 	})
-	// Forget Jev's saved answers so the next inbox load asks it again (e.g. after adding categories).
+	// Forget Jev's saved answers for merchants that still have uncategorized transactions, so answers the owner
+	// has acted on stay, then re-ask in the background: the response does not wait for Jev.
 	mux.HandleFunc("DELETE /api/suggestions/jev", func(w http.ResponseWriter, r *http.Request) {
-		res, err := a.db.ExecContext(r.Context(), `DELETE FROM jev_suggestions`)
+		res, err := a.db.ExecContext(r.Context(), `DELETE FROM jev_suggestions j WHERE EXISTS (
+			SELECT 1 FROM cashflow c JOIN merchant_roots mr ON mr.key=c.merchant_key WHERE mr.root=j.merchant_key AND c.effective_category='')`)
 		if err != nil {
 			apiError(w, err)
 			return
 		}
 		n, _ := res.RowsAffected()
+		if a.jev != nil {
+			go a.jevMerchants(context.Background()) // one run at a time, shared with the sync's step; not tied to the request
+		}
 		jsonResponse(w, 200, map[string]int64{"cleared": n})
 	})
 	mux.HandleFunc("POST /api/suggestions/accept", func(w http.ResponseWriter, r *http.Request) {
