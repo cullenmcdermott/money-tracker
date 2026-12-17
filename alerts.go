@@ -270,7 +270,8 @@ var jevTriageCriteria = map[string]string{
 }
 
 // jevLocations asks Jev, once per merchant, whether the out-of-state place in its recent bank descriptions is where
-// the purchase happened or where the company is based. Only the display name and up to 3 descriptions are sent.
+// the purchase happened or where the company is based. Only the display name and up to 3 descriptions, numbers
+// masked, are sent; descriptions identical after masking are dropped.
 // Every merchant asked is saved (a weak or missing answer as a purchase), so none is asked twice.
 func (a *app) jevLocations(ctx context.Context, txs []alertTx, home string, from time.Time) error {
 	if a.jev == nil || home == "" {
@@ -295,8 +296,10 @@ func (a *app) jevLocations(ctx context.Context, txs []alertTx, home string, from
 			m = &merchant{Name: t.name}
 			todo[t.merchant], keys = m, append(keys, t.merchant)
 		}
-		if len(m.Descriptions) < 3 && !slices.Contains(m.Descriptions, t.desc) {
-			m.Descriptions = append(m.Descriptions, t.desc)
+		if len(m.Descriptions) < 3 {
+			if d := jevScrub(t.desc); !slices.Contains(m.Descriptions, d) {
+				m.Descriptions = append(m.Descriptions, d)
+			}
 		}
 	}
 	for start := 0; start < len(keys); start += jevBatch {
@@ -322,9 +325,9 @@ func (a *app) jevLocations(ctx context.Context, txs []alertTx, home string, from
 	return nil
 }
 
-// jevTriage asks Jev to classify open charge alerts it hasn't judged yet. Sent per alert: the bank description,
-// amount, reasons, whether the account is a credit card or bank account, and the categories that account is usually
-// charged for; plus the home state. Never account names, balances, dates, ids or other transactions.
+// jevTriage asks Jev to classify open charge alerts it hasn't judged yet. Sent per alert: the bank description
+// with numbers masked, amount, reasons, whether the account is a credit card or bank account, the categories that
+// account is usually charged for; plus the home state. Never account names, balances, dates, ids or other transactions.
 // ponytail: one batch per sync; a backlog drains over later syncs.
 func (a *app) jevTriage(ctx context.Context, home string) error {
 	if a.jev == nil {
@@ -354,6 +357,7 @@ func (a *app) jevTriage(ctx context.Context, home string) error {
 			return err
 		}
 		json.Unmarshal(reasons, &c.Reasons)
+		c.Description = jevScrub(c.Description)
 		c.Amount, c.Account = dollars(cents), "bank account"
 		if typ == "credit" {
 			c.Account = "credit card"

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -621,5 +622,102 @@ func TestConfigJevEnabled(t *testing.T) {
 		if strings.Contains(fmt.Sprint(cfg), testJevKey) {
 			t.Error("key in config")
 		}
+	}
+}
+
+func TestJevScrub(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"7-ELEVEN", "7-ELEVEN"},
+		{"SQ *CORNER CAFE 12", "SQ *CORNER CAFE 12"},
+		{"TST* GRILL 99", "TST* GRILL 99"},
+		{"7-ELEVEN STORE 5678", "7-ELEVEN STORE #"},
+		{"DEBIT PURCHASE ****4321", "DEBIT PURCHASE #"},
+		{"ACH PAYMENT XXXX987654", "ACH PAYMENT #"},
+	} {
+		if got := jevScrub(c.in); got != c.want {
+			t.Errorf("jevScrub(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	seven, tool := 0, 0
+	check := func(d string) {
+		switch {
+		case strings.Contains(d, "7-ELEVEN"):
+			if d != "7-ELEVEN STORE #" {
+				t.Errorf("masked description = %q", d)
+			}
+			seven++
+		case strings.Contains(d, "AUSTIN"):
+			if d != "TOOL DEPOT # AUSTIN TX" {
+				t.Errorf("masked description = %q", d)
+			}
+			tool++
+		default:
+			t.Errorf("unexpected description %q", d)
+		}
+	}
+
+	a, fake, today := jevAlertApp(t, func(_, _ string) (string, float64) { return "Other", 0.9 })
+	a.addTx(t, "e1", "7-ELEVEN STORE 5678", -1200)
+	a.addTx(t, "e2", "7-ELEVEN STORE 5679", -1300) // identical after masking: only one is sent
+	a.addCharge(t, "tool", "2026-09-12", "TOOL DEPOT 4321 AUSTIN TX", 59000)
+	a.jevMerchants(context.Background()) // merchant suggestions
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err) // merchant locations and alert triage
+	}
+
+	fake.mu.Lock()
+	bodies := make([]string, len(fake.bodies))
+	for i, b := range fake.bodies {
+		bodies[i] = string(b)
+	}
+	fake.mu.Unlock()
+	digits := regexp.MustCompile(`\d{4,}`)
+	markers := map[string]bool{`"bank_descriptions"`: false, `"descriptions"`: false, `"description"`: false}
+	for _, body := range bodies {
+		if m := digits.FindString(body); m != "" {
+			t.Errorf("request body contains the number %q: %s", m, body)
+		}
+		for marker := range markers {
+			if strings.Contains(body, marker) {
+				markers[marker] = true
+			}
+		}
+		var req struct {
+			State struct {
+				Merchants map[string]struct {
+					BankDescs []string `json:"bank_descriptions"`
+					Descs     []string `json:"descriptions"`
+				} `json:"merchants"`
+				Charges map[string]struct {
+					Description string `json:"description"`
+				} `json:"charges"`
+			} `json:"state"`
+		}
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range req.State.Merchants {
+			for _, d := range append(m.BankDescs, m.Descs...) {
+				check(d)
+			}
+		}
+		for _, c := range req.State.Charges {
+			check(c.Description)
+		}
+	}
+	for marker, sent := range markers {
+		if !sent {
+			t.Errorf("no request with %s reached Jev", marker)
+		}
+	}
+	if seven != 1 {
+		t.Errorf("7-ELEVEN descriptions sent = %d, want 1 (identical after masking are dropped)", seven)
+	}
+	if tool != 4 { // suggestion, location, and triage of both its alerts
+		t.Errorf("TOOL DEPOT descriptions sent = %d, want 4", tool)
+	}
+	if !strings.Contains(strings.Join(bodies, "\n"), "7-ELEVEN") {
+		t.Error("7-ELEVEN did not survive masking unchanged")
 	}
 }

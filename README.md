@@ -117,12 +117,14 @@ Set `JEV_API_KEY` to let Jev answer what your own history and keyword rules can'
 
 Requests are batched, up to 20 questions each. Exactly what is sent:
 
-- For merchants with no local suggestion: the display name, up to 3 raw bank descriptions, the typical amount and whether it's income or spending.
+- For merchants with no local suggestion: the display name, up to 3 bank descriptions, the typical amount and whether it's income or spending. The category names and their descriptions go with every merchant question.
 - How often each merchant charges, and `JEV_HOME_LOCATION` if set.
 - Up to 3 merchants you already categorized per category, as examples.
 - For accounts whose type is uncertain: the institution, account name, and whether the balance is positive, negative or zero.
 - For merchants in an alert whose descriptions name a place: the display name and up to 3 bank descriptions, to ask whether that place is just the company's base.
 - For each new charge alert: its bank description, amount, reasons, whether it was on a credit card or bank account, your top 5 spending categories of the last 90 days, your usual state, and `JEV_HOME_LOCATION` if set.
+
+Numbers in every bank description sent are masked: each run of 4 or more digits, and card masks such as `****1234` or `XXXX1234`, becomes a single `#`; descriptions identical after masking are dropped.
 
 Never sent: balances, amounts for accounts, transaction ids or dates. Errors and timeouts are logged without the key and never break suggestions or sync.
 

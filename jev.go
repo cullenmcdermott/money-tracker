@@ -11,6 +11,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +20,7 @@ import (
 
 // TypeSafe Jev is the optional "phone a friend" fallback: local sources answer first and Jev only sees what they could not.
 // Off unless JEV_API_KEY is set. API: POST /v1/systemone, one shared "state" plus keyed "choice" questions, answers under "answers".
-// Sent for merchants: display name, up to 3 raw bank descriptions, typical amount, income/spending. Sent for accounts:
+// Sent for merchants: display name, up to 3 bank descriptions with numbers masked, typical amount, income/spending. Sent for accounts:
 // institution, account name, balance sign. Nothing else (no ids, balances, dates or transactions).
 
 const (
@@ -161,6 +163,12 @@ func (a *app) jevUsage(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
+// jevScrub masks numbers before a bank description goes to Jev: every run of 4 or more digits, and card masks such
+// as ****1234 or XXXX1234, becomes a single #. Names, prefixes like SQ * or TST* and short numbers stay.
+var jevScrubRe = regexp.MustCompile(`(?:[*xX]{3,})?\d{4,}`)
+
+func jevScrub(s string) string { return jevScrubRe.ReplaceAllString(s, "#") }
+
 // jevMerchantHints is the shared guidance in every merchant question: what each field means, and the card-processor
 // prefixes that hide what a merchant is.
 const jevMerchantHints = "Use its name, bank descriptions, typical amount, kind (income or spending), how many charges it has, " +
@@ -287,7 +295,13 @@ func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, catego
 			if m.TypicalAmount > 0 {
 				kind = "income"
 			}
-			merchant := map[string]any{"name": m.Display, "bank_descriptions": m.RawNames, "typical_amount": float64(m.TypicalAmount) / 100, "kind": kind, "charges": m.Charges}
+			var descs []string // masked, and descriptions identical after masking are dropped
+			for _, d := range m.RawNames {
+				if d := jevScrub(d); !slices.Contains(descs, d) {
+					descs = append(descs, d)
+				}
+			}
+			merchant := map[string]any{"name": m.Display, "bank_descriptions": descs, "typical_amount": float64(m.TypicalAmount) / 100, "kind": kind, "charges": m.Charges}
 			if m.TypicalGap > 0 {
 				merchant["typical_days_between_charges"] = m.TypicalGap
 			}
