@@ -455,6 +455,17 @@ func TestResolvePlan(t *testing.T) {
 	if e := resolvePlan(doc, base, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)).Elapsed; e != 274.0/365 {
 		t.Errorf("October 2 elapsed = %v", e)
 	}
+	// The market swing is weighted over the included accounts' holdings: k's $2,000 of bonds and ira's $2,000 of
+	// US stock is 12%; with the stock account left out, only the bonds' 6% is left.
+	base.allocs = map[string]allocation{"k": {Bonds: 200000}, "ira": {USStock: 200000}}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.12) > 1e-9 {
+		t.Errorf("swing = %v, want 0.12", got)
+	}
+	leftOut := false
+	doc.Accounts["ira"] = planAccountDoc{Include: &leftOut}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.06) > 1e-9 {
+		t.Errorf("swing without the stock account = %v, want 0.06", got)
+	}
 }
 
 func TestSSFactor(t *testing.T) {
@@ -469,7 +480,7 @@ func TestSSFactor(t *testing.T) {
 // lasts in some paths; the same plan gives the same answer every time.
 func TestMarketRuns(t *testing.T) {
 	in := planCase(46, projAccount{ID: "b", Bucket: "taxable", Balance: 500000000, Growth: 6})
-	in.EndAge, in.Spending, in.Inflation = 90, 200000, 3
+	in.EndAge, in.Spending, in.Inflation, in.Swing = 90, 200000, 3, 0.12
 	if c, low := marketRuns(in); c != 1 || len(low) != 45 {
 		t.Errorf("rich: chance %v, %d years", c, len(low))
 	}
@@ -488,6 +499,23 @@ func TestMarketRuns(t *testing.T) {
 	}
 	if c2, _ := marketRuns(in); c2 != c {
 		t.Errorf("not repeatable: %v then %v", c, c2)
+	}
+}
+
+// The plan's market swing comes from the allocation: stock (US and international) at 18%, bonds at 6% and cash
+// at 0, weighted by value; unclassified holdings count as stock, and an all-cash plan has no swing.
+func TestMarketSwing(t *testing.T) {
+	for al, want := range map[allocation]float64{
+		{}:                                   0,    // no holdings at all
+		{Cash: 1000000}:                      0,    // all cash
+		{USStock: 500000, IntlStock: 500000}: 0.18, // all stock
+		{Bonds: 1000000}:                     0.06, // all bonds
+		{Unclassified: 1000000}:              0.18, // unclassified counts as stock
+		{USStock: 250000, IntlStock: 250000, Bonds: 500000}: 0.12, // half stock, half bonds
+	} {
+		if got := marketSwing(al); math.Abs(got-want) > 1e-9 {
+			t.Errorf("%+v: swing %v, want %v", al, got, want)
+		}
 	}
 }
 
