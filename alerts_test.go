@@ -159,6 +159,50 @@ func TestSpendingPace(t *testing.T) {
 	}
 }
 
+// A stored pace alert closes from the list once its month has passed or the recomputed figures are back under
+// the rule, while one still over stays open with its reason worded from the recomputed figures. The stored
+// rows are left alone, so dismissing one still keeps it dismissed.
+func TestPaceAlertsClose(t *testing.T) {
+	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
+	a.jev = nil
+	add := func(id, date, cat string, cents int64) {
+		t.Helper()
+		if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES($1,'a',$2,$3,'BISTRO',$4)`, id, date, -cents, cat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{"2026-06", "2026-07", "2026-08"} {
+		add("d"+m, m+"-10", "Dining", 60000)
+		add("l"+m, m+"-10", "Lodging", 60000)
+	}
+	add("d9", "2026-09-05", "Dining", 100000) // still over: two thirds above the usual by now
+	add("l9", "2026-09-05", "Lodging", 30000) // back under the rule
+	stale := `["Spending so far is 25–50% above the usual by this day of the month"]`
+	for _, key := range []string{"2026-08:Dining", "2026-09:Dining", "2026-09:Lodging"} {
+		if _, err := a.db.Exec(`INSERT INTO alerts(kind,key,reasons) VALUES('pace',$1,$2)`, key, stale); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := a.openAlerts(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("open alerts = %+v", all)
+	}
+	v := all[0]
+	if v.Kind != "pace" || v.Category != "Dining" || v.Month != "2026-09" || v.SoFar != 100000 || v.UsualByNow != 60000 || v.Usual != 60000 {
+		t.Errorf("pace = %+v", v)
+	}
+	if v.Reasons[0] != "Spending so far is over 50% above the usual by this day of the month" {
+		t.Errorf("reason rebuilt from the recomputed figures = %q", v.Reasons[0])
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts`).Scan(&n); err != nil || n != 3 {
+		t.Errorf("stored alerts after closing = %d %v", n, err)
+	}
+}
+
 func TestAlertsAfterSync(t *testing.T) {
 	posted := time.Now().UTC().Add(-24 * time.Hour).Unix()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +459,7 @@ func TestAlertsAPI(t *testing.T) {
 
 	// Both routes through the app; marking the away alert fine remembers the merchant's place as its base.
 	var list []alertView
+	before := len(all) // the GET route judges against the real clock, so the counts below use this snapshot
 	a.call(t, "GET", "/api/alerts", nil, 200, &list)
 	raw := httptest.NewRecorder()
 	a.routes().ServeHTTP(raw, httptest.NewRequest("GET", "/api/alerts", nil))
@@ -428,12 +473,12 @@ func TestAlertsAPI(t *testing.T) {
 	if err := a.db.QueryRow(`SELECT base,source FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&base, &source); err != nil || !base || source != "owner" {
 		t.Errorf("location after dismissing = %v %q %v", base, source, err)
 	}
-	if all, _ = a.openAlerts(context.Background(), today); len(all) != len(list)-1 {
-		t.Errorf("open after dismissing = %d, before %d", len(all), len(list))
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != before-1 {
+		t.Errorf("open after dismissing = %d, before %d", len(all), before)
 	}
 	// Undo reopens it and forgets the base, so a later lone charge there is flagged again.
 	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", away.ID), nil, 200, nil)
-	if all, _ = a.openAlerts(context.Background(), today); len(all) != len(list) {
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != before {
 		t.Errorf("open after undo = %d, want %d", len(all), len(list))
 	}
 	var n int

@@ -723,7 +723,8 @@ function loadAlerts() {
   inflight.add('al')
   api('/alerts').then(v => { D.alerts = v }, e => { state.perr.al = e.message }).finally(() => { inflight.delete('al'); if (state.view === 'alerts' || state.view === 'overview') render() })
 }
-const above = a => Math.round((a.so_far / a.usual_by_now - 1) * 100)
+// A usual-by-now of 0 leaves the ratio unbounded; the card then just says "above usual".
+const above = a => a.usual_by_now ? ` ${Math.round((a.so_far / a.usual_by_now - 1) * 100)}%` : ''
 // One line for the Overview: the newest charge Jev didn't call normal by name, or the categories running high.
 function alertLine() {
   const open = D.alerts || []; if (!open.length) return ''
@@ -744,7 +745,7 @@ function alerts() {
     if (!a.tx) {
       const mx = Math.max(a.so_far, a.usual, 1), cat = esc(catName(a.category))
       return `<article class="acard"><div class="kicker"><span>Spending running high</span><span>${mName(a.month)}</span></div>
-      <h2 class="ahead">${cat} is ${above(a)}% above usual</h2>
+      <h2 class="ahead">${cat} is${above(a)} above usual</h2>
       <div class="figs"><div><b>${usd0(a.so_far)}</b><span>so far</span></div><div><b>${usd0(a.usual_by_now)}</b><span>usual by now</span></div><div><b>${usd0(a.usual)}</b><span>usual month</span></div></div>
       <div class="abar" aria-hidden="true"><i style="width:${f1(a.so_far / mx * 100)}%"></i><b style="left:calc(${f1(a.usual_by_now / mx * 100)}% - 1px)"></b></div>
       <div class="aacts"><button class="btn ghost sm" data-act="alfine" data-i="${i}">Fine this month</button><button class="btn ghost sm" data-act="alcat" data-i="${i}">See ${cat} spending</button></div></article>`
