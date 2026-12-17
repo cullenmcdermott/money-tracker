@@ -233,13 +233,12 @@ func runBackup(ctx context.Context, db *sql.DB) (string, error) {
 	return backupLocked(ctx, db, "", backupKeep())
 }
 
-// backupFiles returns our backup names, newest first (the timestamp sorts lexically). skipSafety leaves out the
-// "-pre-restore" copies, for counting them against BACKUP_KEEP separately.
-func backupFiles(dir string, skipSafety bool) []string {
+// backupFiles returns our backup names, newest first (the timestamp sorts lexically).
+func backupFiles(dir string) []string {
 	entries, _ := os.ReadDir(dir)
 	var names []string
 	for _, e := range entries {
-		if backupName.MatchString(e.Name()) && !e.IsDir() && !(skipSafety && strings.Contains(e.Name(), "-pre-restore")) {
+		if backupName.MatchString(e.Name()) && !e.IsDir() {
 			names = append(names, e.Name())
 		}
 	}
@@ -266,7 +265,7 @@ func prune(dir string, keep int, skip string) {
 		}
 	}
 	var regular, safety []string
-	for _, n := range backupFiles(dir, false) {
+	for _, n := range backupFiles(dir) {
 		if strings.Contains(n, "-pre-restore") {
 			safety = append(safety, n)
 		} else {
@@ -460,7 +459,8 @@ func restoreArchive(ctx context.Context, db *sql.DB, path string) (err error) {
 }
 
 // restoreLocked is the one restore path (API by name, API upload, CLI): validate, take a "-pre-restore" safety backup
-// (abort if that fails, pruning the safety copies down to the newest preRestoreKeep), then replace the data.
+// (abort if that fails, then trim only the safety copies to the newest preRestoreKeep — regular backups stay at
+// BACKUP_KEEP and the file being restored is never pruned), then replace the data.
 // Caller holds bk.run. Returns the safety backup's name.
 func restoreLocked(ctx context.Context, db *sql.DB, path string) (string, error) {
 	if err := validateArchive(ctx, db, path); err != nil {
@@ -470,7 +470,7 @@ func restoreLocked(ctx context.Context, db *sql.DB, path string) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("safety backup failed, nothing was changed: %w", err)
 	}
-	prune(backupDir(), preRestoreKeep, path)
+	prune(backupDir(), backupKeep(), path)
 	if err := restoreArchive(ctx, db, path); err != nil {
 		return safety, fmt.Errorf("restore failed, nothing was changed: %w", err)
 	}
@@ -508,7 +508,7 @@ func (a *app) backupRoutes(mux *http.ServeMux) {
 		dir := backupDir()
 		list := []map[string]any{}
 		var last time.Time
-		for _, n := range backupFiles(dir, false) {
+		for _, n := range backupFiles(dir) {
 			info, err := os.Stat(filepath.Join(dir, n))
 			if err != nil {
 				continue
