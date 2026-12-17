@@ -1423,7 +1423,7 @@ function settings() {
   ${D.me?.auth ? `<section class="panel sec"><h2>Account</h2><div class="frow" style="margin:0"><span>Signed in as <strong>${esc(D.me.email)}</strong></span><button class="btn ghost" data-act="signout">Sign out</button></div></section>` : ''}
   ${backupsSection()}
   <section class="panel sec"><h2>Merchants</h2><p class="muted" style="font-size:13.5px">Rename merchants and merge duplicates, like a store that shows up under several names.</p><div class="frow"><a class="btn ghost" href="#merchants">Manage merchants ${icon('arrow', 16)}</a></div></section>
-  <section class="panel sec"><h2>Smart suggestions (Jev)</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.jev_enabled ? 'On' : 'Off'}</strong>${D.config.jev_enabled ? ` · ${D.config.jev_merchants} merchant${D.config.jev_merchants === 1 ? '' : 's'} scored and saved` : ''}. ${jevUsageLine()}${D.config.jev_enabled ? 'Merchants and accounts the local rules cannot place are sent to Jev: name, bank descriptions, typical amount, and income or spending; for accounts, institution, name, and balance sign; for alerts, the charge’s description, amount and reasons, card or bank account, your usual state and top categories.' : 'Set <code>JEV_API_KEY</code> and restart to turn it on. Nothing is sent to Jev while it is off.'}</p></section>
+  <section class="panel sec"><h2>Smart suggestions (Jev)</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.jev_enabled ? 'On' : 'Off'}</strong>${D.config.jev_enabled ? ` · ${D.config.jev_merchants} merchant${D.config.jev_merchants === 1 ? '' : 's'} scored and saved` : ''}. ${jevUsageLine()}${D.config.jev_enabled ? 'Merchants and accounts the local rules cannot place are sent to Jev: name, bank descriptions, typical amount, and income or spending; for accounts, institution, name, and balance sign; for alerts, the charge’s description, amount and reasons, card or bank account, your usual state and top categories.' : 'Set <code>JEV_API_KEY</code> and restart to turn it on. Nothing is sent to Jev while it is off.'}</p>${jevAccuracyTable()}</section>
   <section class="panel sec"><h2>Fund lookups</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.fund_lookups ? 'On' : 'Off'}</strong>. ${D.config.fund_lookups ? 'After each sync, held fund tickers with no recent split are looked up in the SEC’s public fund filings to split them into stocks, bonds and cash. Only the tickers are sent.' : 'Set <code>SEC_USER_AGENT</code> (your name and email, which the SEC requires) and restart to classify funds from their SEC filings. Until then, set a split for each fund on the Investments page.'}</p></section>
   <section class="panel sec"><h2>Appearance</h2><div class="seg themeseg" role="group" aria-label="Theme">${['system', 'light', 'dark'].map(t => `<button data-act="themeset" data-v="${t}" aria-pressed="${state.theme === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div></section>`
 }
@@ -1433,6 +1433,16 @@ function jevUsageLine() {
   const n = x => x.toLocaleString('en-US'), cost = c => c == null ? '' : `, about $${c < 0.01 ? c.toFixed(4) : c.toFixed(2)}`
   const part = (label, p) => `${label}: ${n(p.requests)} request${p.requests === 1 ? '' : 's'}, ${n(p.input_tokens)} input + ${n(p.output_tokens)} output tokens${cost(p.cost)}`
   return `<br>${part('Last 30 days', u.last_30_days)}. ${part('All time', u.all_time)}. `
+}
+// Jev accuracy in Settings: per confidence band, how many merchants the owner has categorized and how many of those match Jev's saved answer. Hidden until a merchant has been judged.
+function jevAccuracyTable() {
+  const acc = D.config.jev_accuracy; if (!acc) return ''
+  const bands = [['90_up', '90% or more'], ['75_to_89', '75–89%'], ['50_to_74', '50–74%'], ['under_50', 'under 50%']]
+  if (!bands.some(([k]) => acc[k] && acc[k].merchants)) return ''
+  return `<table class="invtbl reptbl" style="margin-top:10px"><thead><tr><th>Jev's confidence</th><th>Merchants you categorized</th><th>Matched Jev</th></tr></thead><tbody>${bands.map(([k, label]) => {
+    const v = acc[k] || { merchants: 0, matches: 0 }
+    return `<tr><td>${label}</td><td>${v.merchants}</td><td>${v.merchants ? `${v.matches} (${Math.round(v.matches * 100 / v.merchants)}%)` : '—'}</td></tr>`
+  }).join('')}</tbody></table>`
 }
 async function loadRules() {
   state.rulesErr = ''
