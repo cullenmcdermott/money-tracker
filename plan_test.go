@@ -255,20 +255,22 @@ func TestProjectByHand(t *testing.T) {
 }
 
 // A taxable account with synced holdings is taxed on the real gain share of a withdrawal: the synced cost plus
-// the value of the no-cost holdings is the basis, growth leaves it alone and a withdrawal takes its share of it
-// with it, so what's above the basis is taxed and a holding at a loss pays no tax at all. An account with no
-// cost data keeps Monarch's 80%-gains assumption.
+// the value of the cost-less cash holdings is the basis, growth leaves it alone and a withdrawal takes its share
+// of it with it, so what's above the basis is taxed and a holding at a loss pays no tax at all. Cost-less
+// holdings that aren't cash keep the 80%-of-gains assumption on their own value; an account with no cost at all
+// keeps Monarch's 80%-gains assumption.
 func TestTaxableBasis(t *testing.T) {
 	// Born 1980, so 46 in 2026, retired through 48: three years. $24,000 of spending a year and nothing else.
-	// The brokerage sent $5,000 of cost and $5,000 of no-cost holdings against the $100,000 balance: the basis
-	// is $10,000, so a withdrawal's gain share is 90% and only 15% of that is grossed up.
+	// The brokerage sent $5,000 of cost and $5,000 of cost-less money market against the $100,000 balance: the
+	// basis is $10,000, so a withdrawal's gain share is 90% and only 15% of that is grossed up.
 	in := planCase(46, projAccount{ID: "tax", Bucket: "taxable", Balance: 10000000, Growth: 10})
 	in.EndAge, in.Spending = 48, 200000
-	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, NoCost: 500000}}
+	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, Cash: 500000, HasCost: true}}
 	// Year one, gain share 1 − 10,000/100,000 = 90%: 24,000 / (1 − 15% × 90%) = 27,745.66 taken, 3,745.66 tax;
-	// the basis falls to 10,000 × 72,254.34/100,000 = 7,225.43 and the balance grows 10% of 86,127.17 to
-	// 80,867.06. Years two and three repeat: growth lifts the balance but leaves the basis alone, so the gain
-	// share rises (to about 91.1%, then 92.1%) and a little more is taken for the tax each time.
+	// the basis falls to 10,000 × 72,254.34/100,000 = 7,225.43, and the 72,254.34 left then grows by 10% of
+	// 100,000 − 27,745.66/2 = 86,127.17, that is 8,612.72, to 80,867.06. Years two and three repeat: growth
+	// lifts the balance but leaves the basis alone, so the gain share rises (to about 91.1%, then 92.1%) and a
+	// little more is taken for the tax each time.
 	want := []planYear{
 		{Year: 2026, Age: 46, Spending: 2400000, Withdrawn: 2774566, Taxes: 374566, Assets: 8086706},
 		{Year: 2027, Age: 47, Spending: 2400000, Withdrawn: 2779700, Taxes: 379700, Assets: 5976692},
@@ -285,14 +287,64 @@ func TestTaxableBasis(t *testing.T) {
 	}
 	// Costs past the balance (a holding at a loss): nothing is above the basis, so no tax and only the
 	// shortfall is withdrawn.
-	in.Costs = map[string]accountCosts{"tax": {Cost: 20000000}}
+	in.Costs = map[string]accountCosts{"tax": {Cost: 20000000, HasCost: true}}
 	if y, _ := project(in); y[0].Withdrawn != 2400000 || y[0].Taxes != 0 || y[1].Taxes != 0 || y[2].Taxes != 0 {
 		t.Errorf("at a loss: %+v", y)
+	}
+	// A cost-less holding that isn't cash keeps the 80%-of-gains assumption on its own value: $5,000 of cost
+	// and $5,000 of cost-less non-cash holdings put the basis at 5,000 + 20% of 5,000 = 6,000, a 94% share.
+	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, Guess: 500000, HasCost: true}}
+	if y, _ := project(in); y[0].Withdrawn != 2793946 || y[0].Taxes != 393946 {
+		t.Errorf("cost-less non-cash holding: %+v", y[0])
 	}
 	// No cost data at all: 80% of a taxable withdrawal is gains.
 	in.Costs = nil
 	if y, _ := project(in); y[0].Withdrawn != 2727273 || y[0].Taxes != 327273 {
 		t.Errorf("with no cost data: %+v", y[0])
+	}
+}
+
+// A brokerage that reports values but no cost basis (common from SimpleFIN) is not cost data: the account
+// keeps the 80%-of-gains assumption, not a gain share of 0. A cost-less cash or money market holding counts as
+// basis; only a holding with a cost makes the basis known.
+func TestPlanBaselineCosts(t *testing.T) {
+	a, today := planApp(t)
+	if _, err := a.db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type,current) VALUES('stock','item','Equity Awards','investment',500000);
+		INSERT INTO holdings(account_id,raw) VALUES
+			('brk','{"symbol":"ACME","description":"Acme Corp","shares":"100","market_value":"80000"}'),
+			('stock','{"symbol":"ACME","description":"Acme Corp","shares":"100","market_value":"80000","cost_basis":"500"}'),
+			('stock','{"symbol":"SWPXX","description":"Sample cash reserve","shares":"1000","market_value":"30000"}'),
+			('stock','{"symbol":"GLOBEX","description":"Globex Corp","shares":"50","market_value":"20000"}')`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := a.planBaseline(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// brk reports values with no cost anywhere: no cost data, the 80% assumption stays.
+	if c := b.costs["brk"]; c != (accountCosts{Guess: 8000000}) {
+		t.Errorf("brk costs = %+v, want the $80,000 holding guessed, no cost data", c)
+	}
+	// stock has a cost, a money market fund and a cost-less holding: the cost and money market are basis, the
+	// cost-less one is assumed 80% gains.
+	want := accountCosts{Cost: 5000000, Cash: 3000000, Guess: 2000000, HasCost: true}
+	if c := b.costs["stock"]; c != want {
+		t.Errorf("stock costs = %+v, want %+v", c, want)
+	}
+	for _, ac := range b.Accounts {
+		if want := ac.ID == "stock"; ac.HasCost != want {
+			t.Errorf("%s has_cost = %v, want %v", ac.ID, ac.HasCost, want)
+		}
+	}
+}
+
+// A Roth withdrawal before 59½ pays the 10% penalty on the whole take, though its gain share is nothing.
+func TestRothEarlyPenalty(t *testing.T) {
+	in := planCase(46, projAccount{ID: "r", Bucket: "roth", Balance: 10000000, PenaltyFreeAge: 59.5})
+	in.EndAge, in.Spending = 48, 200000
+	// 24,000 / (1 − 10%) = 26,666.67 taken, 2,666.67 penalty.
+	if y, _ := project(in); y[0].Withdrawn != 2666667 || y[0].Taxes != 266667 {
+		t.Errorf("Roth before 59½: %+v", y[0])
 	}
 }
 

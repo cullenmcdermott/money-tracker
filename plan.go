@@ -41,8 +41,8 @@ type planAccount struct {
 	Unclear  int64 `json:"unclear"`
 	Internal int64 `json:"internal"`
 	Interest int64 `json:"interest"`
-	// HasCost is true when the synced holdings carry a cost (or a value without one): a taxable withdrawal from
-	// the account is taxed on the share above that basis, not the 80% assumption.
+	// HasCost is true when at least one synced holding carries a cost: a taxable withdrawal from the account is
+	// taxed on the share above that basis, not the 80% assumption.
 	HasCost bool `json:"has_cost"`
 }
 
@@ -63,7 +63,7 @@ type planBaseline struct {
 	UnclearSales  []planEquitySale        `json:"unclear_sales"` // stock sales tied to neither an RSU vest nor an ESPP purchase
 	Accounts      []planAccount           `json:"accounts"`
 	allocs        map[string]allocation   // each account's holdings by class, for the plan's market swing
-	costs         map[string]accountCosts // each account's synced holdings: the cost of those with a known cost, NoCost's value
+	costs         map[string]accountCosts // each account's synced holdings, for the tax on a withdrawal
 }
 
 type planSource struct {
@@ -463,8 +463,7 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		return b, err
 	}
 	for i, ac := range b.Accounts {
-		c := b.costs[ac.ID]
-		b.Accounts[i].HasCost = c.Cost > 0 || c.NoCost > 0
+		b.Accounts[i].HasCost = b.costs[ac.ID].HasCost
 	}
 	return b, nil
 }
@@ -478,12 +477,17 @@ func addSource(m map[string]*planSource, name string, amount int64, date string)
 	m[name].Last = max(m[name].Last, date)
 }
 
-// accountCosts is one account's synced holdings for the plan's taxable-basis tax: Cost sums the positions with
-// a known cost; NoCost is the value of those without, which count as basis and follow the withdrawal's share.
-// The account keeps the 80% gain assumption instead when both are zero.
+// accountCosts is one account's synced holdings for the plan's taxable-basis tax. Cost sums the positions with
+// a known cost; Cash is the value of the cost-less cash and money market positions, which are all basis; Guess
+// is the value of the other cost-less positions, whose gains Monarch assumes to be 80% of their value. HasCost
+// is true when at least one position carried a cost; an account without one keeps the flat 80% assumption.
 type accountCosts struct {
-	Cost, NoCost int64
+	Cost, Cash, Guess int64
+	HasCost           bool
 }
+
+// cashSplit is the split of cash and money market funds: all of it cash.
+var cashSplit = [5]int{0, 0, 0, 10000, 0}
 
 // planHoldings reads every holding: the unvested stock pay, each account's invested value by class, split as
 // on the Investments page, for the plan's market swing, and each account's cost of the positions with one.
@@ -515,14 +519,19 @@ func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, m
 			unvested += p.Value
 			continue
 		}
+		cl := classify(p, classes, now)
 		al := allocs[id]
-		al.add(p.Value, classify(p, classes, now))
+		al.add(p.Value, cl)
 		allocs[id] = al
 		c := costs[id]
-		if p.Cost != nil {
+		switch {
+		case p.Cost != nil:
 			c.Cost += *p.Cost
-		} else {
-			c.NoCost += p.Value
+			c.HasCost = true
+		case cl != nil && cl.Split == cashSplit:
+			c.Cash += p.Value // a money market fund's whole value is basis
+		default:
+			c.Guess += p.Value // no cost and not cash: the 80%-of-gains assumption follows it
 		}
 		costs[id] = c
 	}
@@ -617,8 +626,8 @@ func project(in planInputs) (years []planYear, runOut int) {
 	real := func(g float64) float64 { return (1+g/100)/(1+in.Inflation/100) - 1 }
 	type pot struct {
 		bal, flow      float64
-		basis, cost    float64 // basis: the synced cost and the value of the holdings without one; cost: only those with one
-		hasCost        bool    // a taxable account whose brokerage sent cost basis: its basis is tracked, else the 80% assumption
+		basis          float64 // a taxable account's cost basis; withdrawals take their share of it, growth leaves it
+		hasCost        bool    // the brokerage sent a cost for some holding: its basis is tracked, else the 80% assumption
 		rate, tax      float64
 		penaltyFreeAge float64
 		bucket         string
@@ -628,11 +637,11 @@ func project(in planInputs) (years []planYear, runOut int) {
 	for _, ac := range in.Accounts {
 		p := &pot{bal: float64(ac.Balance), rate: real(ac.Growth), tax: withdrawTax[ac.Bucket], penaltyFreeAge: ac.PenaltyFreeAge, bucket: ac.Bucket}
 		// A taxable account with synced holdings knows its cost basis; contributions and the surplus add to it and
-		// growth leaves it alone, so a withdrawal's gain share is what's above the basis.
+		// growth leaves it alone, so a withdrawal's gain share is what's above the basis. Cost-less cash and money
+		// market holdings are all basis; the other cost-less ones are assumed 80% gains, so 20% of them is basis too.
 		if ac.Bucket == "taxable" {
-			if c := in.Costs[ac.ID]; c.Cost > 0 || c.NoCost > 0 {
-				p.cost = float64(c.Cost)
-				p.basis = p.cost + float64(c.NoCost)
+			if c := in.Costs[ac.ID]; c.HasCost {
+				p.basis = float64(c.Cost) + float64(c.Cash) + 0.2*float64(c.Guess)
 				p.hasCost = true
 			}
 		}
@@ -728,7 +737,7 @@ func project(in planInputs) (years []planYear, runOut int) {
 				p := pots[i+1]
 				p.flow += float64(c)
 				if p.hasCost {
-					p.cost, p.basis = p.cost+float64(c), p.basis+float64(c)
+					p.basis += float64(c)
 				}
 				py.Contributions += c
 			}
@@ -737,25 +746,23 @@ func project(in planInputs) (years []planYear, runOut int) {
 		if net := py.Income - py.Spending; net >= 0 {
 			surplus.flow += float64(net)
 			if surplus.hasCost {
-				surplus.cost, surplus.basis = surplus.cost+float64(net), surplus.basis+float64(net)
+				surplus.basis += float64(net)
 			}
 		} else {
 			need := float64(-net)
 			for _, p := range order {
-				t := p.tax
+				// The gain share is taxed at the bucket's rate; the early-withdrawal penalty rides on the whole take.
+				t := p.tax * gainShare(p)
 				if (p.bucket == "pretax" || p.bucket == "roth") && float64(age) < p.penaltyFreeAge {
 					t += earlyPenalty
 				}
-				// Only the gain share is taxed, so the withdrawal is grossed up by that share alone.
-				g := gainShare(p)
-				take := min(math.Round(need/(1-t*g)), p.bal+p.flow)
+				take := min(math.Round(need/(1-t)), p.bal+p.flow)
 				if take <= 0 {
 					continue
 				}
 				// The withdrawal takes its share of the basis with it, in proportion to what's in the account.
-				f := take / (p.bal + p.flow)
-				p.cost, p.basis = max(0, p.cost*(1-f)), max(0, p.basis*(1-f))
-				tax := math.Round(take * g * t)
+				p.basis = max(0, p.basis*(1-take/(p.bal+p.flow)))
+				tax := math.Round(take * t)
 				p.flow -= take
 				py.Withdrawn += int64(take)
 				py.Taxes += int64(tax)
