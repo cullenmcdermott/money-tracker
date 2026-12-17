@@ -240,6 +240,90 @@ func TestTransferClearsStalePair(t *testing.T) {
 	}
 }
 
+func TestTransferRejectsPurchases(t *testing.T) {
+	withCardAndBrokerage := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db := transferDB(t)
+		if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES
+			('card','item','Contoso Card','credit'),('brk','item','Fabrikam Brokerage','investment')`); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	transferNamed := func(t *testing.T, db *sql.DB, id, account, date, name string, amount int64) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES($1,$2,$3,$4,$5,false)`, id, account, date, amount, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Purchases and investment income never pair, whatever the opposite side looks like.
+	for _, tc := range []struct {
+		name                string
+		negAccount, negName string
+		negAmount           int64
+		posAccount, posName string
+		posAmount           int64
+	}{
+		{"card charge", "card", "CORNER CAFE", -4500, "checking", "PAYROLL", 4500},
+		{"fund buy", "brk", "ACME 500 INDEX FUND", -50000, "checking", "MOBILE DEPOSIT", 50000},
+		{"reinvestment", "brk", "Reinvestment", -3000, "checking", "MOBILE DEPOSIT", 3000},
+		{"dividend", "checking", "RENT", -3000, "brk", "DIVIDEND ACME INDEX FUND", 3000},
+		{"interest", "checking", "RENT", -1100, "brk", "BANK INT 090126-093026 FABRIKAM BANK", 1100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := withCardAndBrokerage(t)
+			transferNamed(t, db, "neg", tc.negAccount, "2026-09-01", tc.negName, tc.negAmount)
+			transferNamed(t, db, "pos", tc.posAccount, "2026-09-03", tc.posName, tc.posAmount)
+			runTransferMatch(t, db)
+			for _, id := range []string{"neg", "pos"} {
+				if peer := transferPeer(t, db, id); peer.Valid {
+					t.Fatalf("%s transfer_id = %v", id, peer)
+				}
+			}
+		})
+	}
+
+	// Payments into a card and moves between bank and brokerage accounts still pair.
+	for _, tc := range []struct {
+		name, inAccount, inName string
+		amount                  int64
+	}{
+		{"card payment", "card", "PAYMENT THANK YOU", 10000},
+		{"brokerage pay-in", "brk", "CASH", 100000},
+		{"funds received", "brk", "Funds Received", 50000},
+		{"journal", "brk", "JOURNAL FRM CONTOSO", 80000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := withCardAndBrokerage(t)
+			transferRow(t, db, "out", "checking", "2026-09-01", -tc.amount, 0)
+			transferNamed(t, db, "in", tc.inAccount, "2026-09-03", tc.inName, tc.amount)
+			runTransferMatch(t, db)
+			for id, want := range map[string]string{"out": "in", "in": "out"} {
+				if peer := transferPeer(t, db, id); !peer.Valid || peer.String != want {
+					t.Fatalf("%s transfer_id = %v, want %s", id, peer, want)
+				}
+			}
+		})
+	}
+
+	// Pairs made before these rules clear, on both sides.
+	t.Run("clears existing bad pair", func(t *testing.T) {
+		db := withCardAndBrokerage(t)
+		transferNamed(t, db, "charge", "card", "2026-09-01", "CORNER CAFE", -4500)
+		transferNamed(t, db, "payroll", "checking", "2026-09-03", "PAYROLL", 4500)
+		if _, err := db.Exec(`UPDATE transactions SET transfer_id=CASE id WHEN 'charge' THEN 'payroll' ELSE 'charge' END`); err != nil {
+			t.Fatal(err)
+		}
+		runTransferMatch(t, db)
+		for _, id := range []string{"charge", "payroll"} {
+			if peer := transferPeer(t, db, id); peer.Valid {
+				t.Fatalf("%s transfer_id = %v", id, peer)
+			}
+		}
+	})
+}
+
 func TestTransferRejectsPartialPair(t *testing.T) {
 	for _, blocked := range []string{"out", "in"} {
 		t.Run(blocked, func(t *testing.T) {
