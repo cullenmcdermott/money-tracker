@@ -41,6 +41,9 @@ type planAccount struct {
 	Unclear  int64 `json:"unclear"`
 	Internal int64 `json:"internal"`
 	Interest int64 `json:"interest"`
+	// HasCost is true when the synced holdings carry a cost (or a value without one): a taxable withdrawal from
+	// the account is taxed on the share above that basis, not the 80% assumption.
+	HasCost bool `json:"has_cost"`
 }
 
 // planBaseline is what the data says, before the owner changes anything. Amounts in cents.
@@ -456,7 +459,14 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 	// Every caller gets the holdings: the plan routes for the market swing and the taxable basis, snapshotPlan
 	// for the unvested stock.
 	b.allocs, b.Unvested, b.costs, err = a.planHoldings(ctx)
-	return b, err
+	if err != nil {
+		return b, err
+	}
+	for i, ac := range b.Accounts {
+		c := b.costs[ac.ID]
+		b.Accounts[i].HasCost = c.Cost > 0 || c.NoCost > 0
+	}
+	return b, nil
 }
 
 func addSource(m map[string]*planSource, name string, amount int64, date string) {
@@ -607,7 +617,8 @@ func project(in planInputs) (years []planYear, runOut int) {
 	real := func(g float64) float64 { return (1+g/100)/(1+in.Inflation/100) - 1 }
 	type pot struct {
 		bal, flow      float64
-		basis, cost    float64 // basis: cost basis and the value of the holdings without one; cost: only those with one
+		basis, cost    float64 // basis: the synced cost and the value of the holdings without one; cost: only those with one
+		hasCost        bool    // a taxable account whose brokerage sent cost basis: its basis is tracked, else the 80% assumption
 		rate, tax      float64
 		penaltyFreeAge float64
 		bucket         string
@@ -622,6 +633,7 @@ func project(in planInputs) (years []planYear, runOut int) {
 			if c := in.Costs[ac.ID]; c.Cost > 0 || c.NoCost > 0 {
 				p.cost = float64(c.Cost)
 				p.basis = p.cost + float64(c.NoCost)
+				p.hasCost = true
 			}
 		}
 		pots = append(pots, p)
@@ -637,17 +649,17 @@ func project(in planInputs) (years []planYear, runOut int) {
 			}
 		}
 	}
-	// gainShare is a pot's gain share on a withdrawal, which a taxable withdrawal is taxed on: the synced
-	// holdings' cost when the account has one, else Monarch's 80% assumption; cash, extra and Roth withdrawals
-	// are no gains, a pre-tax one's whole.
+	// gainShare is a pot's gain share on a withdrawal, which a taxable withdrawal is taxed on: the share of the
+	// pot above its basis when the account has one (nothing, at a loss), else Monarch's 80% assumption; cash,
+	// extra and Roth withdrawals are no gains, a pre-tax one's whole.
 	gainShare := func(p *pot) float64 {
 		if p.bal+p.flow <= 0 {
 			return 0
 		}
 		switch p.bucket {
 		case "taxable":
-			if p.cost > 0 {
-				return min(max(p.cost/(p.bal+p.flow), 0), 1)
+			if p.hasCost {
+				return min(max(1-p.basis/(p.bal+p.flow), 0), 1)
 			}
 			return 0.8
 		case "pretax":
@@ -713,15 +725,20 @@ func project(in planInputs) (years []planYear, runOut int) {
 		if working {
 			for i, ac := range in.Accounts {
 				c := share(ac.Contribution)
-				pots[i+1].flow += float64(c)
+				p := pots[i+1]
+				p.flow += float64(c)
+				if p.hasCost {
+					p.cost, p.basis = p.cost+float64(c), p.basis+float64(c)
+				}
 				py.Contributions += c
 			}
 		}
 		// What's left over goes to the surplus account, which for a taxable one is basis too.
 		if net := py.Income - py.Spending; net >= 0 {
 			surplus.flow += float64(net)
-			surplus.cost += float64(net)
-			surplus.basis += float64(net)
+			if surplus.hasCost {
+				surplus.cost, surplus.basis = surplus.cost+float64(net), surplus.basis+float64(net)
+			}
 		} else {
 			need := float64(-net)
 			for _, p := range order {
@@ -729,14 +746,16 @@ func project(in planInputs) (years []planYear, runOut int) {
 				if (p.bucket == "pretax" || p.bucket == "roth") && float64(age) < p.penaltyFreeAge {
 					t += earlyPenalty
 				}
-				take := min(math.Round(need/(1-t)), p.bal+p.flow)
+				// Only the gain share is taxed, so the withdrawal is grossed up by that share alone.
+				g := gainShare(p)
+				take := min(math.Round(need/(1-t*g)), p.bal+p.flow)
 				if take <= 0 {
 					continue
 				}
 				// The withdrawal takes its share of the basis with it, in proportion to what's in the account.
 				f := take / (p.bal + p.flow)
 				p.cost, p.basis = max(0, p.cost*(1-f)), max(0, p.basis*(1-f))
-				tax := math.Round(take * gainShare(p) * t)
+				tax := math.Round(take * g * t)
 				p.flow -= take
 				py.Withdrawn += int64(take)
 				py.Taxes += int64(tax)

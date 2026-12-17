@@ -254,24 +254,25 @@ func TestProjectByHand(t *testing.T) {
 	}
 }
 
-// A taxable account with synced holdings is taxed on the real gain share of a withdrawal: cost as the start of
-// the basis, the surplus added to it as it arrives, growth leaving it alone. An account with no cost data keeps
-// Monarch's 80%-gains assumption.
+// A taxable account with synced holdings is taxed on the real gain share of a withdrawal: the synced cost plus
+// the value of the no-cost holdings is the basis, growth leaves it alone and a withdrawal takes its share of it
+// with it, so what's above the basis is taxed and a holding at a loss pays no tax at all. An account with no
+// cost data keeps Monarch's 80%-gains assumption.
 func TestTaxableBasis(t *testing.T) {
-	// Born 1980, so 46 in 2026, working one more year, then retired through 48: $36,000 of spending a year
-	// ($30,000 of it plus $6,000 of health care until 65), $25,000 of pay. The brokerage sent cost for $2,000
-	// of its $10,000; $2,000 of it is a no-cost money market fund.
-	in := planCase(47, projAccount{ID: "tax", Bucket: "taxable", Balance: 10000000, Growth: 10})
-	in.EndAge, in.Income, in.Spending = 48, 250000, 300000
-	in.Costs = map[string]accountCosts{"tax": {Cost: 200000, NoCost: 200000}}
-	// Year one: the shortfall takes 7,058.82 at a 27.9%-of-balance gain share (basis 4,000 in 10,000), 1,968 tax.
-	// Year two: basis 12,258.82 − 4,235.29 × 12,258.82/10,258.82 = 7,201.82, gain share 7,201.82/10,258.82,
-	// of the 4,235.29 taken 2,972 gain, 67.59 tax; basis 3,227.11, account 6,837.65. Year three repeats the
-	// withdrawal at a 47.2% share, so its tax is lower still.
+	// Born 1980, so 46 in 2026, retired through 48: three years. $24,000 of spending a year and nothing else.
+	// The brokerage sent $5,000 of cost and $5,000 of no-cost holdings against the $100,000 balance: the basis
+	// is $10,000, so a withdrawal's gain share is 90% and only 15% of that is grossed up.
+	in := planCase(46, projAccount{ID: "tax", Bucket: "taxable", Balance: 10000000, Growth: 10})
+	in.EndAge, in.Spending = 48, 200000
+	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, NoCost: 500000}}
+	// Year one, gain share 1 − 10,000/100,000 = 90%: 24,000 / (1 − 15% × 90%) = 27,745.66 taken, 3,745.66 tax;
+	// the basis falls to 10,000 × 72,254.34/100,000 = 7,225.43 and the balance grows 10% of 86,127.17 to
+	// 80,867.06. Years two and three repeat: growth lifts the balance but leaves the basis alone, so the gain
+	// share rises (to about 91.1%, then 92.1%) and a little more is taken for the tax each time.
 	want := []planYear{
-		{Year: 2026, Age: 46, Income: 3000000, Spending: 3600000, Withdrawn: 705882, Taxes: 1968, Assets: 10258824},
-		{Year: 2027, Age: 47, Spending: 3600000, Withdrawn: 4235294, Taxes: 6759, Assets: 6837648},
-		{Year: 2028, Age: 48, Spending: 3600000, Withdrawn: 4235294, Taxes: 3859, Assets: 3074354},
+		{Year: 2026, Age: 46, Spending: 2400000, Withdrawn: 2774566, Taxes: 374566, Assets: 8086706},
+		{Year: 2027, Age: 47, Spending: 2400000, Withdrawn: 2779700, Taxes: 379700, Assets: 5976692},
+		{Year: 2028, Age: 48, Spending: 2400000, Withdrawn: 2784544, Taxes: 384544, Assets: 3650590},
 	}
 	years, _ := project(in)
 	if len(years) != len(want) {
@@ -282,15 +283,16 @@ func TestTaxableBasis(t *testing.T) {
 			t.Errorf("year %d = %+v\n         want %+v", i, years[i], want[i])
 		}
 	}
-	// Costs past their value (sales booked, cost basis not yet updated): the gain share is the whole withdrawal.
+	// Costs past the balance (a holding at a loss): nothing is above the basis, so no tax and only the
+	// shortfall is withdrawn.
 	in.Costs = map[string]accountCosts{"tax": {Cost: 20000000}}
-	if y, _ := project(in); y[1].Taxes != int64(math.Round(0.15*4235294)) {
-		t.Errorf("cost past the balance: taxes %d", y[1].Taxes)
+	if y, _ := project(in); y[0].Withdrawn != 2400000 || y[0].Taxes != 0 || y[1].Taxes != 0 || y[2].Taxes != 0 {
+		t.Errorf("at a loss: %+v", y)
 	}
 	// No cost data at all: 80% of a taxable withdrawal is gains.
 	in.Costs = nil
-	if y, _ := project(in); y[1].Taxes != int64(math.Round(0.15*0.8*4235294)) {
-		t.Errorf("with no cost data: taxes %d", y[1].Taxes)
+	if y, _ := project(in); y[0].Withdrawn != 2727273 || y[0].Taxes != 327273 {
+		t.Errorf("with no cost data: %+v", y[0])
 	}
 }
 

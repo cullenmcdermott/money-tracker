@@ -1308,7 +1308,7 @@ function plan() {
     </div>
     ${planChart(P, changed ? Dp : null, ra, v)}
     <div class="legend"><span><i style="background:var(--income)"></i>${changed ? (dirty ? 'With your changes (not saved)' : 'Your plan') : 'From your data'}, steady market</span>${changed ? '<span><i class="dash"></i>From your data</span>' : ''}<span><i class="dash low"></i>A poor market: 1 in 10 markets end up below this each year</span><span>Shaded: retirement</span><span style="color:var(--spend)">Events</span><span style="color:var(--cat-x2)">Goals</span></div>
-    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 5,000 possible markets with a ±${Math.round(P.swing * 100)}% yearly swing taken from your holdings. Aim for 80% or more. Taxes are flat (taxable 12%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
+    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 5,000 possible markets with a ±${Math.round(P.swing * 100)}% yearly swing taken from your holdings. Aim for 80% or more. Taxes are flat (taxable 15%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
   </section>
   <section class="panel" style="margin-top:16px"><div class="phead"><h2>Your numbers</h2>
     ${dirty ? `<div class="frow" style="margin:0"><button class="btn" data-act="plankeep" ${PL.busy ? 'disabled' : ''}>Keep these changes</button><button class="btn ghost" data-act="planundo">Undo changes</button></div>` : changed ? '<button class="linkbtn" data-act="planalldata">Use all my data again</button>' : ''}</div>
@@ -1378,6 +1378,9 @@ function sourcesHTML(P, accts) {
   if (B.paired) left.push(`${usd0(B.paired)} a year moved between your cash and investment accounts that wasn’t matched as a transfer (up to 10 days apart): left out of income, spending and contributions.`)
   if (B.interest_monthly) left.push(`${usd0(B.interest_monthly * 12)} a year of interest paid into your deposit accounts: it’s their growth, so it isn’t income too.`)
   const unclear = B.unclear_sales.map(u => `${u.date} ${esc(name(u.account_id))}: ${usd0(u.amount)}`).join(' · ')
+  // Taxable accounts whose brokerage sent no cost basis keep the 80%-of-a-withdrawal-is-gains assumption; the
+  // rest are taxed on the share above their synced basis.
+  const noBasis = inPlan.filter(a => (PL.vals.accounts?.[a.id]?.bucket ?? a.bucket) === 'taxable' && !a.has_cost)
   const yr = P.years[0]?.year
   return `<details class="psec" ${PL.open?.sources ?? true ? 'open' : ''} data-sec="sources"><summary>Where the numbers come from <span class="muted">so nothing counts twice</span></summary>
     ${item(`Take-home pay: ${usd0(P.income_from_data)} a month`, `The average of your last ${m} months of deposits into checking, savings and cards (${usd0(B.income_monthly)} a month), less the sources you don’t count. Pick them under Your numbers.`)}
@@ -1386,7 +1389,7 @@ function sourcesHTML(P, accts) {
     ${left.length ? item('Left out', left.join('<br>')) : ''}
     ${unclear ? item('Stock sales we couldn’t place, left out', `${unclear}. None follows an RSU vest or ESPP purchase in the same account (in an account with both, within the week before). If they’re pay, raise Stock pay in Your numbers.`) : ''}
     ${yr && P.elapsed > 0 ? item(`${yr}: the rest of the year`, `Only the ${pct(1 - P.elapsed)} of ${yr} still ahead is projected; what’s past is already in your balances.`) : ''}
-    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock, the flat tax rates and, on taxable accounts whose brokerage sent no cost basis, the 80% of a withdrawal that’s gains. Change any of them in Your numbers and Accounts.`)}
+    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock, the flat tax rates${noBasis.length ? ` and, on ${noBasis.map(a => esc(name(a.id))).join(' and ')} whose brokerage sent no cost basis, the 80% of a withdrawal that’s gains` : ''}. Change any of them in Your numbers and Accounts.`)}
   </details>`
 }
 // Included assets by age: the plan as a line and area, the data-only plan dashed, a poor market dotted,
