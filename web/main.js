@@ -1266,8 +1266,10 @@ function plan() {
   const dirty = planDirty(), P = dirty && PL.proj ? PL.proj.projection : D.projection, Dp = dirty && PL.proj ? PL.proj.data_projection : D.data_projection
   const changed = canon(v) !== canon(dataOnly(v))
   const ra = v.retire_age ?? D.defaults.retire_age, end = v.end_age ?? D.defaults.end_age, age = new Date().getFullYear() - v.birth_year
-  const at = (p, age) => (p.years.find(y => y.age === age) || p.years.at(-1)).assets
-  const lasts = p => p.run_out ? `Runs out at ${p.run_out}` : `Past ${p.years.at(-1).age}`
+  // Assets at the end of the year before retirement: in the retirement year withdrawals have already taken a share.
+  const at = (p, age) => (p.years.find(y => y.age === Math.max(age - 1, p.years[0].age)) || p.years.at(-1)).assets
+  // A single short year the plan recovers from is a temporary gap, not a run-out: run_out only comes when the money is out for good.
+  const lasts = p => p.run_out ? `Runs out at ${p.run_out}` : p.years.some(y => y.shortfall) ? `Short in ${p.years.find(y => y.shortfall).year}` : `Past ${p.years.at(-1).age}`
   const accts = D.baseline.accounts, acc = id => v.accounts?.[id] || {}
   const included = accts.filter(a => acc(a.id).include ?? a.include), nowV = included.reduce((s, a) => s + Math.max(0, a.balance), 0)
   const knob = ([k, label, kind, help]) => {

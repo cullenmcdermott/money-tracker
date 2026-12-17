@@ -562,11 +562,14 @@ type planEvent struct {
 
 // projAccount is one included account as the projection sees it.
 type projAccount struct {
-	ID             string
-	Bucket         string
-	Balance        int64
-	Growth         float64 // nominal %
-	Contribution   int64   // a year, until retirement
+	ID           string
+	Bucket       string
+	Balance      int64
+	Growth       float64 // nominal %
+	Contribution int64   // a year, until retirement
+	// FromData is the account's own contribution from the data, a year: a what-if above it is new money on top
+	// of the surplus and comes out of it, so the same pay isn't saved twice.
+	FromData       int64
 	PenaltyFreeAge float64
 }
 
@@ -621,7 +624,8 @@ const earlyPenalty = 0.10
 // project runs the plan year by year in today's dollars (every rate made real by inflation). Each year:
 // income and events, then contributions, then the surplus saved or the shortfall withdrawn (extra savings,
 // cash, taxable, pre-tax, Roth, grossed up for tax and the early penalty), then growth on the starting
-// balance plus half the year's flow. runOut is the first age with a shortfall, 0 if none.
+// balance plus half the year's flow. runOut is the age the money doesn't recover from, from which every year
+// to the end is short or assets stay at 0, 0 if none; a gap the plan recovers from is not a run-out.
 func project(in planInputs) (years []planYear, runOut int) {
 	real := func(g float64) float64 { return (1+g/100)/(1+in.Inflation/100) - 1 }
 	type pot struct {
@@ -731,6 +735,9 @@ func project(in planInputs) (years []planYear, runOut int) {
 		for _, p := range pots {
 			p.flow = 0
 		}
+		// A what-if contribution above the account's own data figure is new money on top of the surplus: it
+		// comes out of the year's surplus, so the same pay isn't saved twice.
+		extra := int64(0)
 		if working {
 			for i, ac := range in.Accounts {
 				c := share(ac.Contribution)
@@ -740,10 +747,11 @@ func project(in planInputs) (years []planYear, runOut int) {
 					p.basis += float64(c)
 				}
 				py.Contributions += c
+				extra += max(0, c-share(ac.FromData))
 			}
 		}
 		// What's left over goes to the surplus account, which for a taxable one is basis too.
-		if net := py.Income - py.Spending; net >= 0 {
+		if net := py.Income - py.Spending - extra; net >= 0 {
 			surplus.flow += float64(net)
 			if surplus.hasCost {
 				surplus.basis += float64(net)
@@ -781,10 +789,12 @@ func project(in planInputs) (years []planYear, runOut int) {
 			p.bal = max(0, p.bal+p.flow+math.Round(rate*part*(p.bal+p.flow/2)))
 			py.Assets += int64(p.bal)
 		}
-		if py.Shortfall > 0 && runOut == 0 {
-			runOut = age
-		}
 		years = append(years, py)
+	}
+	// runOut is the first age the money doesn't recover from: from there on every year is short or assets stay
+	// at 0. A single short year the plan recovers from is a temporary gap, not a run-out.
+	for i := len(years) - 1; i >= 0 && (years[i].Shortfall > 0 || years[i].Assets == 0); i-- {
+		runOut = years[i].Age
 	}
 	return years, runOut
 }
@@ -969,7 +979,7 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 			loc.Unclassified += h.Unclassified + max(max(ac.Balance, 0)-(h.USStock+h.IntlStock+h.Bonds+h.Cash+h.Other+h.Unclassified), 0)
 		}
 		in.Accounts = append(in.Accounts, projAccount{ID: ac.ID, Bucket: bucket, Balance: max(ac.Balance, 0), Growth: or(o.Growth, g),
-			Contribution: or(o.Contribution, ac.Contribution), PenaltyFreeAge: ac.PenaltyFreeAge})
+			Contribution: or(o.Contribution, ac.Contribution), FromData: ac.Contribution, PenaltyFreeAge: ac.PenaltyFreeAge})
 		if bucket == "taxable" {
 			in.Costs[ac.ID] = b.costs[ac.ID]
 		}
