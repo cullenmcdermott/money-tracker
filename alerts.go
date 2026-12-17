@@ -426,7 +426,6 @@ type alertView struct {
 	Reasons       []string     `json:"reasons"`
 	Jev           string       `json:"jev"` // '', none (no answer), normal, unusual or suspicious
 	JevConfidence float64      `json:"jev_confidence"`
-	Checked       bool         `json:"checked"` // Jev judged it normal, confidently: listed apart from open alerts
 	Tx            *alertTxView `json:"tx,omitempty"`
 	Related       *alertTxView `json:"related,omitempty"`
 	// Pace alerts, computed on each load: the category and month, spending so far (the month's total once it's
@@ -438,12 +437,8 @@ type alertView struct {
 	Usual      int64  `json:"usual,omitempty"`
 }
 
-// openAlerts lists alerts not yet marked fine, newest first.
+// openAlerts lists every alert not yet marked fine: newest first, with alerts Jev called normal after the rest.
 func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, error) {
-	minConfidence := 0.5
-	if a.jev != nil {
-		minConfidence = a.jev.minConfidence
-	}
 	txCols := func(t, acc string) string {
 		return t + `.id,` + t + `.date,COALESCE(mr_` + t + `.display_name,NULLIF(` + t + `.merchant,''),` + t + `.name),` + t + `.name,-` + t + `.amount,` + acc + `.name`
 	}
@@ -451,7 +446,7 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 		`+txCols("t", "ta")+`,`+txCols("r", "ra")+`
 		FROM alerts al LEFT JOIN transactions t ON t.id=al.transaction_id LEFT JOIN accounts ta ON ta.id=t.account_id LEFT JOIN merchant_roots mr_t ON mr_t.key=t.merchant_key
 		LEFT JOIN transactions r ON r.id=al.related_transaction_id LEFT JOIN accounts ra ON ra.id=r.account_id LEFT JOIN merchant_roots mr_r ON mr_r.key=r.merchant_key
-		WHERE al.dismissed_at IS NULL ORDER BY COALESCE(t.date,'9999') DESC,al.id DESC`)
+		WHERE al.dismissed_at IS NULL ORDER BY (al.jev_choice='normal')::int,COALESCE(t.date,'9999') DESC,al.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +468,6 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 			return nil, err
 		}
 		json.Unmarshal(reasons, &v.Reasons)
-		v.Checked = v.Jev == "normal" && v.JevConfidence >= minConfidence
 		v.Tx, v.Related = txView(t), txView(r)
 		if v.Kind == "pace" {
 			v.Month, v.Category, _ = strings.Cut(key, ":")
