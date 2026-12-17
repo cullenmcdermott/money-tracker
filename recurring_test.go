@@ -267,3 +267,50 @@ func TestRecurringKindsIncomeAndMarks(t *testing.T) {
 		t.Errorf("cross-origin request changed the mark: %+v", r)
 	}
 }
+
+func TestRecurringPriceChange(t *testing.T) {
+	d := func(s string) time.Time { v, _ := time.Parse(time.DateOnly, s); return v }
+	today := d("2026-09-20")
+	// Ten monthly charges at 1200, then high of them at 2000.
+	sub := func(high int) []charge {
+		n := 10 + high
+		cs := make([]charge, n)
+		for i := range cs {
+			cs[i].date = d("2026-09-05").AddDate(0, i-n, 0)
+			cs[i].amount = 1200
+			if i >= 10 {
+				cs[i].amount = 2000
+			}
+		}
+		return cs
+	}
+	// The last 3 charges decide Typical: one 2000 among 1200s is not enough yet.
+	for high, want := range map[int]int64{1: 1200, 2: 2000, 3: 2000} {
+		r, ok := detectRecurring(sub(high), today, "subscription")
+		if !ok || r.Amount != 2000 || r.Typical != want || r.Monthly != 2000 {
+			t.Errorf("subscription, %d charge(s) at the new price: ok=%v amount=%d typical=%d monthly=%d, want typical %d", high, ok, r.Amount, r.Typical, r.Monthly, want)
+		}
+	}
+	if r, _ := detectRecurring(sub(1), today, "bill"); r.Typical != 1200 || r.Monthly != 1200 {
+		t.Errorf("bill follows the last 3 charges too: %+v", r)
+	}
+	// Income keeps the whole-history median: a bonus in the last deposits must not move Typical.
+	pay := func(high int) []charge {
+		n := 10 + high
+		cs := make([]charge, n)
+		for i := range cs {
+			cs[i].date = d("2026-09-18").AddDate(0, 0, -14*(n-1-i))
+			cs[i].amount = 350000
+			if i >= 10 {
+				cs[i].amount = 400000
+			}
+		}
+		return cs
+	}
+	for high := 0; high <= 3; high++ {
+		r, ok := detectRecurring(pay(high), today, "income")
+		if !ok || r.Typical != 350000 {
+			t.Errorf("income, %d deposit(s) at the new amount: ok=%v typical=%d, want the whole-history median 350000", high, ok, r.Typical)
+		}
+	}
+}
