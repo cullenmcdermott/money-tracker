@@ -226,7 +226,7 @@ money-tracker import-statements [--account <account id or last digits>] [--dry-r
 | `OIDC_*`, `SESSION_SECRET` | required | See [Sign-in](#sign-in). |
 | `BACKUP_DIR` | `data/backups` (`/data/backups` in the image) | Must be writable by uid 65532 in the container. |
 | `BACKUP_KEEP` | `14` | |
-| `BACKUP_TIME` | `03:00` | `HH:MM`, server local time. The image has no time zone data, so this is UTC there. |
+| `BACKUP_TIME` | `03:00` | `HH:MM` in the server's time zone: it follows `TZ` (UTC when `TZ` is unset). The binary carries its own zone data, so `TZ` works in the image. |
 | `BACKUP_MAX_UPLOAD` | `1073741824` | Largest restore upload, in bytes. |
 | `ASSESSOR_URL` | unset | A county assessor's public ArcGIS parcel layer query endpoint (`…/FeatureServer/<layer>/query`). Turns on daily home value refresh for property accounts imported with `import-monarch --property`. |
 | `ASSESSOR_FIELDS` | `PARCEL,TOTALVALUE,PROPYEAR` | That layer's parcel number, total assessed value and tax year fields, comma-separated. |
