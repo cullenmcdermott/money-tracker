@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -129,7 +130,10 @@ func nportSplit(ctx context.Context, seriesID string) (split [5]int, filed strin
 	if err != nil {
 		return split, "", err
 	}
-	if body, err = secGet(ctx, u.Path[:strings.LastIndex(u.Path, "/")]+"/primary_doc.xml"); err != nil {
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") {
+		return split, "", fmt.Errorf("filing link %q is not an absolute path", newest.Href)
+	}
+	if body, err = secGet(ctx, path.Dir(u.Path)+"/primary_doc.xml"); err != nil {
 		return split, "", err
 	}
 	var doc struct {
