@@ -1,6 +1,18 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,6 +110,127 @@ func TestInvestmentPositions(t *testing.T) {
 	a.call(t, "GET", "/api/networth", nil, 200, &nwAfter)
 	if len(nwAfter) != 1 || nwAfter[0]["total"] != float64(3801000) || len(nwBefore) != 1 || nwBefore[0]["total"] != nwAfter[0]["total"] {
 		t.Errorf("net worth = %v, want the balances only (3,801,000)", nwAfter)
+	}
+}
+
+// TestHoldingsHistory syncs twice on one day and once on the next: holdings_history keeps one row per day, holding
+// that day's last positions, and an account that sends no holdings gets no row. Backup and restore keep the table,
+// and an older backup without it still restores.
+func TestHoldingsHistory(t *testing.T) {
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day1 := time.Now().UTC().Truncate(24 * time.Hour)
+	now := day1.Add(12 * time.Hour)
+	// The brokerage sends EXMXX at 100, 200 then 300 shares; the checking account never has holdings.
+	shares := "100"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{
+			"accounts": [
+				{"org":{"name":"Test Bank"},"id":"broker","name":"Brokerage","currency":"USD","balance":"1000.00","balance-date":%d,
+				 "holdings":[{"symbol":"EXMXX","description":"Example Money Market","shares":%q,"market_value":"%s.00"}]},
+				{"org":{"name":"Test Bank"},"id":"debit","name":"Checking","currency":"USD","balance":"500.00","balance-date":%d}
+			]
+		}`, now.Unix(), shares, shares, now.Unix())
+	}))
+	defer server.Close()
+	a := app{db: db, simplefin: simplefinClient{
+		client:    server.Client(),
+		accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin",
+		now:       func() time.Time { return now },
+	}, now: func() time.Time { return now }}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() {
+		if err := a.syncSimplefin(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dayShares := func(day time.Time) string {
+		var s string
+		err := db.QueryRow(`SELECT holdings->0->>'shares' FROM holdings_history WHERE account_id='sf:broker' AND date=$1`, day.Format(time.DateOnly)).Scan(&s)
+		if err != nil {
+			t.Fatalf("day %s: %v", day.Format(time.DateOnly), err)
+		}
+		return s
+	}
+
+	sync() // first sync of day 1
+	if got := dayShares(day1); got != "100" {
+		t.Fatalf("day 1 after first sync = %q, want 100", got)
+	}
+	shares = "200"
+	sync() // second sync of day 1: the last one of the day wins
+	if got := dayShares(day1); got != "200" {
+		t.Errorf("day 1 after second sync = %q, want 200", got)
+	}
+	now = day1.AddDate(0, 0, 1).Add(12 * time.Hour)
+	shares = "300"
+	sync() // first sync of day 2
+	if got := dayShares(now.Truncate(24 * time.Hour)); got != "300" {
+		t.Errorf("day 2 = %q, want 300", got)
+	}
+	if got := dayShares(day1); got != "200" {
+		t.Errorf("day 1 changed after day 2 sync = %q, want 200", got)
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM holdings_history`).Scan(&rows); err != nil || rows != 2 {
+		t.Errorf("rows = %d, %v; want 2 (one per day)", rows, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM holdings_history WHERE account_id='sf:debit'`).Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("account without holdings = %d rows, %v; want 0", rows, err)
+	}
+
+	// Backup and restore keep the table, row for row.
+	t.Setenv("BACKUP_DIR", filepath.Join(t.TempDir(), "backups"))
+	path := makeBackup(t, db)
+	dst, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreLocked(context.Background(), dst, path); err != nil {
+		t.Fatal(err)
+	}
+	if want, got := dumpRows(t, db), dumpRows(t, dst); !reflect.DeepEqual(want, got) {
+		t.Fatalf("restored rows differ:\nwant %v\ngot  %v", want, got)
+	}
+
+	// An archive older than the table (no holdings_history file) still restores; the table comes back empty.
+	m, data, err := snapshot(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(m.Tables, "holdings_history")
+	delete(data, "holdings_history")
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	put := func(name string, b []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(b)), ModTime: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write(b)
+	}
+	mb, _ := json.MarshalIndent(m, "", "  ")
+	put("manifest.json", mb)
+	for _, tb := range backupTables {
+		if tb != "holdings_history" {
+			put(tb+".csv", data[tb])
+		}
+	}
+	tw.Close()
+	gz.Close()
+	old := filepath.Join(t.TempDir(), "old.tar.gz")
+	if err := os.WriteFile(old, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreLocked(context.Background(), dst, old); err != nil {
+		t.Fatalf("old backup: %v", err)
+	}
+	if err := dst.QueryRow(`SELECT COUNT(*) FROM holdings_history`).Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("holdings_history after old backup = %d rows, %v; want 0", rows, err)
 	}
 }
 
