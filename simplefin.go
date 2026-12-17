@@ -361,7 +361,14 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			}
 		}
 	}
-	windowDate := start.Format("2006-01-02")
+	// The delete below must only clear days the fetch fully covers: it starts at start's time of day, so when
+	// start is not midnight its own day is only half covered, and a pending row posted before then would be
+	// deleted without ever being asked for again (the floor's time of day is not midnight).
+	deleteFrom := start
+	if day := deleteFrom.Truncate(24 * time.Hour); !day.Equal(deleteFrom) {
+		deleteFrom = day.AddDate(0, 0, 1)
+	}
+	windowDate := deleteFrom.Format("2006-01-02")
 	u, err := url.Parse(accessURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User == nil {
 		return "", errors.New("invalid SimpleFIN access URL")
@@ -533,6 +540,22 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 		} else if _, err := dbtx.ExecContext(ctx, `DELETE FROM balances WHERE account_id=$1 AND date=$2`, accountID, today.Format("2006-01-02")); err != nil {
 			return "", err
 		}
+		// Brokerages can leave a sale pending for weeks and never mark it posted; on investment and other
+		// accounts a row counts as posted 14 days after its date, so it still reaches investment_activity.
+		// Cash and card accounts keep the pending flag SimpleFIN sends.
+		var acctType string
+		if err := dbtx.QueryRowContext(ctx, `SELECT type FROM accounts WHERE id=$1`, accountID).Scan(&acctType); err != nil {
+			return "", err
+		}
+		countsAsPosted := acctType == "investment" || acctType == "other"
+		pendingFloor := today.Add(-14 * 24 * time.Hour).Format("2006-01-02")
+		if countsAsPosted {
+			// Rows an earlier sync stored while the sale was still pending count as posted once they age out;
+			// this runs before the delete below, which clears pending rows for a re-read.
+			if _, err := dbtx.ExecContext(ctx, `UPDATE transactions SET pending=false WHERE account_id=$1 AND pending AND date<=$2`, accountID, pendingFloor); err != nil {
+				return "", err
+			}
+		}
 		if _, err := dbtx.ExecContext(ctx, `DELETE FROM transactions WHERE account_id=$1 AND pending AND date>=$2`, accountID, windowDate); err != nil {
 			return "", err
 		}
@@ -551,9 +574,13 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 				continue
 			}
 			date := time.Unix(posted, 0).UTC().Format("2006-01-02")
+			pending := transaction.Pending || transaction.Posted == 0
+			if countsAsPosted && pending && date <= pendingFloor {
+				pending = false
+			}
 			_, err = dbtx.ExecContext(ctx, `INSERT INTO transactions(id,account_id,date,amount,name,merchant,pending) VALUES($1,$2,$3,$4,$5,$6,$7)
 				ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,date=excluded.date,amount=excluded.amount,name=excluded.name,merchant=excluded.merchant,pending=excluded.pending`,
-				"sf:"+account.ID+":"+transaction.ID, accountID, date, amount, transaction.Description, transaction.Payee, transaction.Pending || transaction.Posted == 0)
+				"sf:"+account.ID+":"+transaction.ID, accountID, date, amount, transaction.Description, transaction.Payee, pending)
 			if err != nil {
 				return "", err
 			}

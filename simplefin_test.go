@@ -413,3 +413,142 @@ func TestSyncDue(t *testing.T) {
 	check("failed attempt an hour ago", false, `INSERT INTO items(id,last_synced_at) VALUES('simplefin', to_char(now() - interval '25 hours','YYYY-MM-DD"T"HH24:MI:SSOF'));
 		INSERT INTO simplefin_requests(at) VALUES(now() - interval '1 hour')`)
 }
+
+func newFakeBridge(t *testing.T, handler http.HandlerFunc) (*app, *sql.DB) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	a := app{db: db, simplefin: simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin"}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	return &a, db
+}
+
+// A brokerage never marks its sales posted, so pending rows sit at the 89-day fetch floor. The delete of the
+// fetch window uses the floor's calendar date, but the fetch starts at the floor's time of day: the floor's
+// day is only half covered, and a pending row posted before then is not asked for again. Rows 88, 89 and 90
+// days old must all survive the sync, and the sync must never ask for more than 89 days.
+func TestPendingAtSyncFloor(t *testing.T) {
+	now := time.Now().UTC()
+	day := func(days int) time.Time { return now.AddDate(0, 0, -days).Truncate(24 * time.Hour) }
+	rows := []struct {
+		id, date string
+		posted   int64
+	}{
+		{"s88", day(88).Format(time.DateOnly), day(88).Add(12 * time.Hour).Unix()},
+		{"s89", day(89).Format(time.DateOnly), day(89).Unix()}, // before the floor's time of day
+		{"s90", day(90).Format(time.DateOnly), day(90).Unix()},
+	}
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
+		end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
+		if start < now.Add(-89*24*time.Hour).Unix() {
+			t.Errorf("sync asked SimpleFIN for more than 89 days: start-date %d", start)
+		}
+		tx := make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row.posted >= start && row.posted < end { // the bridge honours start-date
+				tx = append(tx, fmt.Sprintf(`{"id":%q,"posted":%d,"amount":"-1000.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true}`, row.id, row.posted))
+			}
+		}
+		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"5000.00","transactions":[%s]}]}`, strings.Join(tx, ","))
+	})
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES($1,'sf:checking',$2,-100000,'SHARESALE',true)`, "sf:checking:"+row.id, row.date); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		var date string
+		var pending bool
+		if err := db.QueryRow(`SELECT date,pending FROM transactions WHERE id=$1`, "sf:checking:"+row.id).Scan(&date, &pending); err != nil {
+			t.Errorf("%s-day-old pending row lost from the sync: %v", strings.TrimPrefix(row.id, "s"), err)
+			continue
+		}
+		if date != row.date || !pending {
+			t.Errorf("%s-day-old row = %q, pending %v; want %q and still pending (a cash account keeps the flag)", strings.TrimPrefix(row.id, "s"), date, pending, row.date)
+		}
+	}
+}
+
+// A brokerage that never posts its sales: a pending sale counts as posted 14 days after its date, so it
+// reaches investment_activity; and when the bridge sends the same sale twice on one day while it settles --
+// once gross, once net of a small fee, then a journal out equal to the net -- only the net one counts.
+func TestPendingBrokerageRowSettles(t *testing.T) {
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	settled := today.AddDate(0, 0, -20) // older than 14 days: counts as posted
+	recent := today.AddDate(0, 0, -2)   // younger: stays pending
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[
+			{"id":"broker","name":"Brokerage","currency":"USD","balance":"100000.00","transactions":[
+				{"id":"gross","posted":%d,"amount":"1000.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true},
+				{"id":"net","posted":%d,"amount":"995.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true},
+				{"id":"jour","posted":%d,"amount":"-995.00","description":"Journal To Checking XY99","pending":false},
+				{"id":"hold","posted":%d,"amount":"500.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true}]},
+			{"id":"checking","name":"Checking","currency":"USD","balance":"1000.00","transactions":[
+				{"id":"hold","posted":%d,"amount":"-50.00","description":"Rent check","pending":true}]}]}`,
+			settled.Add(12*time.Hour).Unix(), settled.Add(13*time.Hour).Unix(), settled.Add(14*time.Hour).Unix(), recent.Add(12*time.Hour).Unix(), today.AddDate(0, 0, -30).Add(12*time.Hour).Unix())
+	})
+	// A row an earlier sync stored that the bridge no longer sends: the sync ages it out on its own.
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES
+			('sf:broker','simplefin','Brokerage','investment'),('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES
+			('sf:broker:stale','sf:broker',$1,25000,'Contribution',true)`, today.AddDate(0, 0, -30).Format(time.DateOnly)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id      string
+		pending bool
+	}{
+		{"sf:broker:gross", false}, // 20 days old: counts as posted
+		{"sf:broker:net", false},
+		{"sf:broker:jour", false},
+		{"sf:broker:hold", true},   // 2 days old: still pending
+		{"sf:broker:stale", false}, // aged out even though the bridge stopped sending it
+		{"sf:checking:hold", true}, // a cash account keeps the flag SimpleFIN sends, 30 days on
+	} {
+		var pending bool
+		if err := db.QueryRow(`SELECT pending FROM transactions WHERE id=$1`, row.id).Scan(&pending); err != nil {
+			t.Errorf("%s missing: %v", row.id, err)
+		} else if pending != row.pending {
+			t.Errorf("%s pending = %v, want %v", row.id, pending, row.pending)
+		}
+	}
+	// The settled sale reaches investment_activity as a contribution; the gross duplicate does not count.
+	var kind string
+	var amount int64
+	if err := db.QueryRow(`SELECT kind,amount FROM investment_activity WHERE id='sf:broker:net'`).Scan(&kind, &amount); err != nil || kind != "contribution" || amount != 99500 {
+		t.Errorf("net sale in investment_activity = %q, %d, %v; want contribution, 99500", kind, amount, err)
+	}
+	for _, id := range []string{"sf:broker:gross", "sf:broker:hold"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM investment_activity WHERE id=$1`, id).Scan(&count); err != nil || count != 0 {
+			t.Errorf("%s counted in investment_activity: %d, %v; want not counted", id, count, err)
+		}
+	}
+	var staleCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM investment_activity WHERE id='sf:broker:stale'`).Scan(&staleCount); err != nil || staleCount != 1 {
+		t.Errorf("aged-out row in investment_activity: %d, %v; want 1", staleCount, err)
+	}
+}
