@@ -328,54 +328,71 @@ func TestProjectScenarios(t *testing.T) {
 }
 
 func TestPlanAPI(t *testing.T) {
-	a, _ := planApp(t)
-	var got struct {
-		Doc        *planDoc     `json:"doc"`
-		Baseline   planBaseline `json:"baseline"`
-		Projection *struct {
-			Years  []planYear `json:"years"`
-			RunOut int        `json:"run_out"`
-		} `json:"projection"`
-	}
-	a.call(t, "GET", "/api/plan", nil, 200, &got)
-	if got.Doc != nil || got.Projection != nil || len(got.Baseline.Accounts) == 0 {
-		t.Fatalf("before setup = %+v", got)
-	}
-	var bad map[string]string
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "retire_age": 5}, 400, &bad)
-	if !strings.Contains(bad["error"], "retire_age") {
-		t.Errorf("validation error = %q", bad["error"])
-	}
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "events": []map[string]any{{"kind": "expense", "name": "Car", "year": 2029, "amount": -5}}}, 400, &bad)
-	if !strings.Contains(bad["error"], "events[0].amount") {
-		t.Errorf("event validation error = %q", bad["error"])
-	}
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985}, 200, &got)
-	if got.Doc == nil || got.Projection == nil || got.Projection.Years[0].Age != time.Now().Year()-1985 {
-		t.Fatalf("after setup = %+v", got.Projection)
-	}
+	// The baseline averages the complete months up to today, so the clock is pinned and the assertions run for a
+	// January and a December date, the fixture's months extended up to each date so every month of the window has
+	// data.
+	for _, pin := range []string{"2026-12-15", "2027-01-15"} {
+		t.Run(pin, func(t *testing.T) {
+			a, _ := planApp(t)
+			today, _ := time.Parse(time.DateOnly, pin)
+			a.now = func() time.Time { return today }
+			first := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+			for d := time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC); d.Before(first); d = d.AddDate(0, 1, 0) {
+				m := d.Format("2006-01")
+				if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name) VALUES($1,'chk',$2,500000,'PAYROLL'),($3,'chk',$2,-300000,'GROCER')`,
+					"in"+m, m+"-05", "out"+m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got struct {
+				Doc        *planDoc     `json:"doc"`
+				Baseline   planBaseline `json:"baseline"`
+				Projection *struct {
+					Years  []planYear `json:"years"`
+					RunOut int        `json:"run_out"`
+				} `json:"projection"`
+			}
+			a.call(t, "GET", "/api/plan", nil, 200, &got)
+			if got.Doc != nil || got.Projection != nil || len(got.Baseline.Accounts) == 0 {
+				t.Fatalf("before setup = %+v", got)
+			}
+			var bad map[string]string
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "retire_age": 5}, 400, &bad)
+			if !strings.Contains(bad["error"], "retire_age") {
+				t.Errorf("validation error = %q", bad["error"])
+			}
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "events": []map[string]any{{"kind": "expense", "name": "Car", "year": 2029, "amount": -5}}}, 400, &bad)
+			if !strings.Contains(bad["error"], "events[0].amount") {
+				t.Errorf("event validation error = %q", bad["error"])
+			}
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985}, 200, &got)
+			if got.Doc == nil || got.Projection == nil || got.Projection.Years[0].Age != today.Year()-1985 {
+				t.Fatalf("after setup = %+v", got.Projection)
+			}
 
-	// A what-if returns both projections and saves nothing.
-	var what struct {
-		Projection     planProjection `json:"projection"`
-		DataProjection planProjection `json:"data_projection"`
-	}
-	a.call(t, "POST", "/api/plan/projection", map[string]any{"birth_year": 1985, "spending_monthly": 100}, 200, &what)
-	if what.Projection.Years[1].Spending != 1200 || what.DataProjection.Years[1].Spending != 300000*12 {
-		t.Errorf("what-if spending = %d, data %d", what.Projection.Years[1].Spending, what.DataProjection.Years[1].Spending)
-	}
-	a.call(t, "GET", "/api/plan", nil, 200, &got)
-	if got.Doc.Spending != nil {
-		t.Errorf("a what-if was saved: %+v", got.Doc)
-	}
+			// A what-if returns both projections and saves nothing.
+			var what struct {
+				Projection     planProjection `json:"projection"`
+				DataProjection planProjection `json:"data_projection"`
+			}
+			a.call(t, "POST", "/api/plan/projection", map[string]any{"birth_year": 1985, "spending_monthly": 100}, 200, &what)
+			if what.Projection.Years[1].Spending != 1200 || what.DataProjection.Years[1].Spending != 300000*12 {
+				t.Errorf("what-if spending = %d, data %d", what.Projection.Years[1].Spending, what.DataProjection.Years[1].Spending)
+			}
+			a.call(t, "GET", "/api/plan", nil, 200, &got)
+			if got.Doc.Spending != nil {
+				t.Errorf("a what-if was saved: %+v", got.Doc)
+			}
 
-	req := httptest.NewRequest("PUT", "/api/plan", strings.NewReader(`{"birth_year":1990}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://evil.test")
-	w := httptest.NewRecorder()
-	security(a.routes()).ServeHTTP(w, req)
-	if w.Code != 403 {
-		t.Errorf("cross-origin PUT: HTTP %d", w.Code)
+			req := httptest.NewRequest("PUT", "/api/plan", strings.NewReader(`{"birth_year":1990}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://evil.test")
+			w := httptest.NewRecorder()
+			security(a.routes()).ServeHTTP(w, req)
+			if w.Code != 403 {
+				t.Errorf("cross-origin PUT: HTTP %d", w.Code)
+			}
+		})
 	}
 }
 

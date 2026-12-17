@@ -28,7 +28,16 @@ var site embed.FS
 type app struct {
 	db        *sql.DB
 	simplefin simplefinClient
-	jev       *jevClient // nil = Jev off
+	jev       *jevClient       // nil = Jev off
+	now       func() time.Time // nil = time.Now
+}
+
+// clock is a.now() when set, else time.Now, so an app built without a clock still works.
+func (a *app) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func env(key, fallback string) string {
