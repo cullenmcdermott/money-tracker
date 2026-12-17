@@ -961,7 +961,7 @@ func runPlan(d planDoc, b planBaseline, today time.Time) planProjection {
 
 func (a *app) planRoutes(mux *http.ServeMux) {
 	view := func(w http.ResponseWriter, r *http.Request) {
-		today := time.Now()
+		today := a.clock()
 		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
@@ -989,7 +989,7 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 		if !decode(w, r, &d) {
 			return d, false
 		}
-		if err := d.validate(time.Now().Year()); err != nil {
+		if err := d.validate(a.clock().Year()); err != nil {
 			jsonResponse(w, 400, map[string]string{"error": err.Error()})
 			return d, false
 		}
@@ -1014,7 +1014,7 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 		if !ok {
 			return
 		}
-		today := time.Now()
+		today := a.clock()
 		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
@@ -1153,7 +1153,7 @@ func (a *app) goals(ctx context.Context, today time.Time) ([]goalView, error) {
 
 func (a *app) goalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/goals", func(w http.ResponseWriter, r *http.Request) {
-		v, err := a.goals(r.Context(), time.Now())
+		v, err := a.goals(r.Context(), a.clock())
 		if err != nil {
 			apiError(w, err)
 			return
