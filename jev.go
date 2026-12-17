@@ -161,6 +161,43 @@ func (a *app) jevUsage(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
+// jevAccuracy says how often Jev's saved answers matched the owner's own categorization, per confidence band.
+// The owner's choice for a merchant is the most common user_category across its cash transactions, or the
+// merchant's remembered category when there is none; categories that came only from a rule and saved answers
+// without a category do not count. Merged merchants resolve through merchant_roots.
+func (a *app) jevAccuracy(ctx context.Context) (map[string]any, error) {
+	out := map[string]any{}
+	for _, band := range []string{"90_up", "75_to_89", "50_to_74", "under_50"} {
+		out[band] = map[string]int64{"merchants": 0, "matches": 0}
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT band, COUNT(*), COUNT(*) FILTER (WHERE cat=jev) FROM (
+		SELECT CASE WHEN j.confidence>=0.9 THEN '90_up' WHEN j.confidence>=0.75 THEN '75_to_89'
+			WHEN j.confidence>=0.5 THEN '50_to_74' ELSE 'under_50' END band, j.category jev,
+			COALESCE(top.cat, NULLIF(mr.category,'')) cat
+		FROM jev_suggestions j
+		JOIN merchant_roots mr ON mr.key=j.merchant_key
+		LEFT JOIN LATERAL (
+			SELECT t.user_category cat FROM cashflow t JOIN merchant_roots k ON k.key=t.merchant_key
+			WHERE k.root=mr.root AND t.user_category<>''
+			GROUP BY t.user_category ORDER BY COUNT(*) DESC, t.user_category LIMIT 1
+		) top ON true
+		WHERE j.category<>''
+	) s WHERE cat<>'' GROUP BY band`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var band string
+		var merchants, matches int64
+		if err := rows.Scan(&band, &merchants, &matches); err != nil {
+			return nil, err
+		}
+		out[band] = map[string]int64{"merchants": merchants, "matches": matches}
+	}
+	return out, rows.Err()
+}
+
 // jevMerchantHints is the shared guidance in every merchant question: what each field means, and the card-processor
 // prefixes that hide what a merchant is.
 const jevMerchantHints = "Use its name, bank descriptions, typical amount, kind (income or spending), how many charges it has, " +

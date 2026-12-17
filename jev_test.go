@@ -623,3 +623,59 @@ func TestConfigJevEnabled(t *testing.T) {
 		}
 	}
 }
+
+// TestJevAccuracy: the saved Jev answers are judged against the owner's own categories. Covers a match, a
+// mismatch, a merged merchant judged through its remembered category, and the merchants that must not count:
+// one categorized only by a rule, one still uncategorized, one with an empty saved answer.
+func TestJevAccuracy(t *testing.T) {
+	a := categoryApp(t)
+	a.addTx(t, "m1", "ACME WIDGETS 55", -2500) // acme widgets: 2x Shopping beats 1x Groceries
+	a.addTx(t, "m2", "ACME WIDGETS 56", -3500)
+	a.addTx(t, "m8", "ACME WIDGETS 57", -1500)
+	a.addTx(t, "m3", "BETA BOOKS", -2000)         // mismatch: Jev said Shopping, the owner chose Groceries
+	a.addTx(t, "m4", "CORNER CAFE", -500)         // merged into main brew
+	a.addTx(t, "m5", "MAIN BREW CO", -600)        // remembers Dining; no user_category anywhere
+	a.addTx(t, "m6", "GAMMA GARAGE", -800)        // gets its category from a rule only
+	a.addTx(t, "m7", "DELTA DEPOT", -900)         // under 50% band, matches
+	a.addTx(t, "m9", "EPSILON ELECTRONICS", -700) // Jev answered, the owner never did
+	a.addTx(t, "m10", "ZETA ZONE", -400)          // saved answer is empty: not judged
+	for id, cat := range map[string]string{"m1": "Shopping", "m2": "Shopping", "m8": "Groceries", "m3": "Groceries", "m7": "Home", "m10": "Home"} {
+		if _, err := a.db.Exec(`UPDATE transactions SET user_category=$1 WHERE id=$2`, cat, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.Exec(`INSERT INTO rules(pattern,category) VALUES('gamma','Groceries'); UPDATE merchants SET category='Dining' WHERE key='main brew';
+		UPDATE merchants SET merged_into='main brew' WHERE key='corner cafe'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyRules(context.Background(), a.db); err != nil { // gamma garage becomes rule-categorized
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO jev_suggestions(merchant_key,category,confidence) VALUES
+		('acme widgets','Shopping',0.95),
+		('beta books','Shopping',0.8),
+		('main brew','Dining',0.6),
+		('corner cafe','',0),
+		('gamma garage','Shopping',0.7),
+		('delta depot','Home',0.4),
+		('epsilon electronics','Shopping',0.95),
+		('zeta zone','',0)`); err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		JevAccuracy map[string]struct {
+			Merchants int64 `json:"merchants"`
+			Matches   int64 `json:"matches"`
+		} `json:"jev_accuracy"`
+	}
+	a.call(t, "GET", "/api/config", nil, 200, &cfg)
+	want := map[string][2]int64{"90_up": {1, 1}, "75_to_89": {1, 0}, "50_to_74": {1, 1}, "under_50": {1, 1}}
+	if len(cfg.JevAccuracy) != len(want) {
+		t.Fatalf("jev_accuracy = %v", cfg.JevAccuracy)
+	}
+	for band, w := range want {
+		if g := cfg.JevAccuracy[band]; g.Merchants != w[0] || g.Matches != w[1] {
+			t.Errorf("band %s = %d merchants, %d matches; want %d, %d", band, g.Merchants, g.Matches, w[0], w[1])
+		}
+	}
+}
