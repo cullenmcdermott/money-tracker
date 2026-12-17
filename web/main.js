@@ -120,10 +120,14 @@ async function refreshTotals() {
 /* ---------- flow model ---------- */
 function buildModel(key) {
   const t = totals(periodMonths()), total = Math.max(t.income, t.expense)
-  const cats = cache.get('c:' + key).map(r => ({ raw: r.category, name: catName(r.category), amt: r.amount }))
+  // A category refunded more than it was charged nets at or below zero: it gets no outflow band, its total shows
+  // as Refunds on the income side, so no band ever has a negative width.
+  const refunds = cache.get('c:' + key).filter(r => r.amount <= 0).reduce((s, r) => s + r.amount, 0)
+  const cats = cache.get('c:' + key).filter(r => r.amount > 0).map(r => ({ raw: r.category, name: catName(r.category), amt: r.amount }))
   const inc = cache.get('i:' + key), top = inc.slice(0, 3), rest = inc.slice(3).reduce((s, r) => s + r.amount, 0)
   const src = top.map((r, i) => ({ id: 'src:' + i, name: r.source, amt: r.amount, kind: 'src', color: 'var(--income)', f: { flow: 'in', q: r.source } }))
   if (rest > 0) src.push({ id: 'src:other', name: 'Other', amt: rest, kind: 'src', color: 'var(--income)', f: { flow: 'in' } })
+  if (refunds < 0) src.push({ id: 'src:refunds', name: 'Refunds', amt: -refunds, kind: 'src', color: 'var(--ink2)' })
   if (t.expense > t.income) src.push({ id: 'src:savings', name: 'From savings', amt: t.expense - t.income, kind: 'src', color: 'var(--ink2)' })
   let out = cats.map((c, i) => ({ id: 'cat:' + i, name: c.name, amt: c.amt, kind: 'cat', color: catColor(c.raw), f: { cat: c.raw === '' ? '__none' : c.raw } }))
   // Categories under 3% of spending fold into one flow (the top 6 always show) until it is clicked open.
@@ -642,7 +646,7 @@ function spending() {
    ${rows.length ? rows.map((r, i) => {
     const av = avg(r), d = av == null ? null : r.v - av
     return `<button class="srow" data-act="spendcat" data-i="${i}"><span class="nm"><span class="dot" style="background:${r.color}"></span>${esc(r.name)}</span>
-      <span class="track"><span class="fill" style="width:${f1(r.v / mx * 100)}%;background:${r.color}"></span>${av != null ? `<span class="avg" style="left:calc(${f1(av / mx * 100)}% - 1px)"></span>` : ''}</span>
+      <span class="track"><span class="fill" style="width:${f1(Math.max(r.v, 0) / mx * 100)}%;background:${r.color}"></span>${av != null ? `<span class="avg" style="left:calc(${f1(av / mx * 100)}% - 1px)"></span>` : ''}</span>
       <span class="v">${usd0(r.v)}</span><span class="p">${pct(r.v / total)}</span>
       <span class="d">${n > 1 ? `${usd0(Math.round(r.v / n))} a month` : d == null ? (r.raw == null ? '' : 'No prior months') : `${usd0(Math.abs(d))} ${d >= 0 ? 'above' : 'below'} avg of ${usd0(av)}`}</span></button>`
   }).join('') : `<div class="empty">No spending in ${esc(label)}.</div>`}

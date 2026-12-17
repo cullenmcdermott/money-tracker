@@ -181,9 +181,11 @@ const institutionWordSQL = `COALESCE((SELECT w FROM regexp_split_to_table(lower(
 	WHERE w NOT IN ('charles','bank','us','the','investments','financial','group','of','and','na') AND length(w) > 2 LIMIT 1), '~')`
 
 func (a *app) monthly(ctx context.Context) ([]map[string]any, error) {
+	// A refund (cashflow.refund) is money out coming back in: it lowers spending, and is not income. A month whose
+	// refunds outweigh its charges stays net negative: clamping it would break income minus spending.
 	rows, err := a.db.QueryContext(ctx, `SELECT substr(date,1,7),
-		COALESCE(SUM(CASE WHEN amount>0 THEN amount END),0),
-		COALESCE(-SUM(CASE WHEN amount<0 THEN amount END),0)
+		COALESCE(SUM(CASE WHEN amount>0 AND NOT refund THEN amount END),0),
+		COALESCE(-SUM(CASE WHEN amount<0 OR refund THEN amount END),0)
 		FROM cashflow GROUP BY substr(date,1,7) ORDER BY 1`)
 	if err != nil {
 		return nil, err
@@ -331,7 +333,8 @@ func (a *app) routes() http.Handler {
 		if r.URL.Query().Get("by") == "merchant" {
 			col, field = "COALESCE(NULLIF("+displayMerchantSQL+",''),t.name)", "merchant"
 		}
-		rows, err := a.db.QueryContext(r.Context(), `SELECT `+col+`, -SUM(t.amount) FROM cashflow t WHERE substr(t.date,1,7) BETWEEN $1 AND $2 AND t.amount<0 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
+		// Refunds net against what they were charged to, so a category can come out below zero for the period.
+		rows, err := a.db.QueryContext(r.Context(), `SELECT `+col+`, -SUM(t.amount) FROM cashflow t WHERE substr(t.date,1,7) BETWEEN $1 AND $2 AND (t.amount<0 OR t.refund) GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var key string
 			var amount int64
@@ -447,7 +450,7 @@ func (a *app) routes() http.Handler {
 			jsonResponse(w, 400, map[string]string{"error": periodErr})
 			return
 		}
-		rows, err := a.db.QueryContext(r.Context(), `SELECT COALESCE(NULLIF(merchant,''),name),SUM(amount) FROM cashflow WHERE amount>0 AND substr(date,1,7) BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
+		rows, err := a.db.QueryContext(r.Context(), `SELECT COALESCE(NULLIF(merchant,''),name),SUM(amount) FROM cashflow WHERE amount>0 AND NOT refund AND substr(date,1,7) BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var source string
 			var amount int64

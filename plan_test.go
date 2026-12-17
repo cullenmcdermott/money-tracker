@@ -127,6 +127,27 @@ func TestPlanBaseline(t *testing.T) {
 	}
 }
 
+// A refund in a spending category nets off the baseline's spending and stays out of income.
+func TestPlanBaselineRefund(t *testing.T) {
+	a, today := planApp(t)
+	if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES('groc-back','chk','2026-08-10',50000,'GROCER RETURN','Groceries')`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := a.planBaseline(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The $500 refund comes off the five months' $30,000 of spending, and never reaches the income.
+	if b.Spending != 290000 || b.Income != 500000 {
+		t.Errorf("baseline spending %d, income %d, want 290000 and 500000", b.Spending, b.Income)
+	}
+	for _, s := range b.IncomeSources {
+		if s.Name == "GROCER RETURN" {
+			t.Errorf("refund %q counted as income", s.Name)
+		}
+	}
+}
+
 func TestClassifySales(t *testing.T) {
 	const lapse, espp, sale = "RESTRICTED STOCK LAPSE", "EMPLOYEE STOCK PURCHASE PLAN DEPOSIT", "SHARESALE"
 	kindOf := func(rows ...contribRow) (s planAccount, unclear int) {
