@@ -569,7 +569,7 @@ type projAccount struct {
 	Contribution int64   // a year, until retirement
 	// FromData is the account's own contribution from the data, a year: a what-if above it is new money on top
 	// of the surplus and comes out of it, so the same pay isn't saved twice.
-	FromData        int64
+	FromData       int64
 	PenaltyFreeAge float64
 }
 
