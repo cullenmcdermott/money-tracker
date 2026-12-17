@@ -16,7 +16,7 @@ import (
 
 // Alerts flag charges worth a look (a stolen card shows up as a new merchant, an odd amount, a test charge, a
 // duplicate or a lone purchase far from home) and categories running well above their usual pace. Detection runs
-// after each sync over the last 14 days, the window sync re-reads, and stores candidates in alerts.
+// after each sync over the last 14 days, and stores candidates in alerts.
 // ponytail: thresholds are constants, tune them against real alerts.
 const (
 	alertWindowDays   = 14

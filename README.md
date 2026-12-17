@@ -75,7 +75,7 @@ The app reads one long-lived access URL (`https://user:pass@host/path`) from `SI
    The token is read from stdin, which keeps it out of shell history and `ps`, and only the access URL is printed.
 3. Give it to the app as `SIMPLEFIN_ACCESS_URL`.
 
-The server checks once an hour, at a random minute. It syncs when the last successful sync is more than 23 hours old and no request has gone to SimpleFIN in the past 4 hours. **Sync now** in Settings syncs immediately. Each sync re-reads the last 14 days, and further back to the oldest transaction still pending (up to 89 days), so late-posting transactions, like brokerage sales that stay pending for weeks, are picked up.
+The server checks once an hour, at a random minute. It syncs when the last successful sync is more than 23 hours old and no request has gone to SimpleFIN in the past 4 hours. **Sync now** in Settings syncs immediately. Each sync re-reads the 44 days before the last sync, and further back to the oldest transaction still pending (up to 89 days), so late-posting transactions, like brokerage sales that stay pending for weeks, are picked up.
 
 ## Sign-in
 
