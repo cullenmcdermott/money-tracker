@@ -343,12 +343,13 @@ func (a *app) routes() http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /api/accounts", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := a.db.QueryContext(r.Context(), `SELECT a.institution,a.id,a.name,a.mask,a.type,a.user_type,a.guess_confident,a.subtype,a.current,a.available,a.currency,a.item_id FROM accounts a ORDER BY a.institution,a.name`)
+		rows, err := a.db.QueryContext(r.Context(), `SELECT a.institution,a.id,a.name,a.mask,a.type,a.user_type,a.guess_confident,a.subtype,a.current,a.available,a.currency,a.item_id,a.balance_date FROM accounts a ORDER BY a.institution,a.name`)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var institution, id, name, mask, typ, userType, subtype, currency, itemID string
 			var guessConfident bool
 			var current, available sql.NullInt64
-			err := rows.Scan(&institution, &id, &name, &mask, &typ, &userType, &guessConfident, &subtype, &current, &available, &currency, &itemID)
+			var balanceDate sql.NullString
+			err := rows.Scan(&institution, &id, &name, &mask, &typ, &userType, &guessConfident, &subtype, &current, &available, &currency, &itemID, &balanceDate)
 			var c, av any
 			if current.Valid {
 				c = current.Int64
@@ -356,7 +357,11 @@ func (a *app) routes() http.Handler {
 			if available.Valid {
 				av = available.Int64
 			}
-			return map[string]any{"institution": institution, "id": id, "name": name, "mask": mask, "type": typ, "type_source": typeSource(userType), "type_confident": userType != "" || guessConfident, "subtype": subtype, "current": c, "available": av, "currency": currency, "item_id": itemID}, err
+			var bd any
+			if balanceDate.Valid {
+				bd = balanceDate.String
+			}
+			return map[string]any{"institution": institution, "id": id, "name": name, "mask": mask, "type": typ, "type_source": typeSource(userType), "type_confident": userType != "" || guessConfident, "subtype": subtype, "current": c, "available": av, "currency": currency, "item_id": itemID, "balance_date": bd}, err
 		})
 	})
 	mux.HandleFunc("GET /api/transactions", func(w http.ResponseWriter, r *http.Request) {
