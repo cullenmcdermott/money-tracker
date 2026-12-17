@@ -138,7 +138,7 @@ func TestBackupRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := backupFiles(dir)
+	got := backupFiles(dir, false)
 	if len(got) != 3 || got[0] != name || got[2] != "money-20260101T000003Z.tar.gz" {
 		t.Fatalf("kept %v", got)
 	}
@@ -150,6 +150,52 @@ func TestBackupRetention(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			t.Fatalf("temp file left behind: %s", e.Name())
 		}
+	}
+	// Safety copies are pruned on their own: never counted against BACKUP_KEEP, newest 3 kept.
+	for _, n := range []string{"20260201T000001Z", "20260201T000002Z", "20260201T000003Z", "20260201T000004Z", "20260201T000005Z"} {
+		os.WriteFile(filepath.Join(dir, "money-"+n+"-pre-restore.tar.gz"), nil, 0600)
+	}
+	if _, err := runBackup(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	pres := []string{}
+	for _, n := range backupFiles(dir, false) {
+		if strings.Contains(n, "-pre-restore") {
+			pres = append(pres, n)
+		}
+	}
+	if len(pres) != 3 || pres[0] != "money-20260201T000005Z-pre-restore.tar.gz" || pres[2] != "money-20260201T000003Z-pre-restore.tar.gz" {
+		t.Fatalf("kept safety copies %v", pres)
+	}
+}
+
+// TestRestoreOldestAtLimit: with BACKUP_KEEP reached, restoring the oldest backup must not prune it away before it
+// is read, and the restore's safety copy must not evict a regular backup either.
+func TestRestoreOldestAtLimit(t *testing.T) {
+	db := backupTestDB(t)
+	t.Setenv("BACKUP_KEEP", "1")
+	dir := backupDir()
+	os.MkdirAll(dir, 0700)
+	seedBackup(t, db)
+	newest := makeBackup(t, db) // one regular backup, at the limit
+	good, err := os.ReadFile(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldest := "money-20200101T000001Z.tar.gz"
+	os.WriteFile(filepath.Join(dir, oldest), good, 0600) // an older copy of the same archive
+	before := dumpRows(t, db)
+	safety, err := restoreLocked(context.Background(), db, filepath.Join(dir, oldest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{oldest, filepath.Base(newest), safety} {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Errorf("%s was deleted during the restore", n)
+		}
+	}
+	if got := dumpRows(t, db); !reflect.DeepEqual(before, got) {
+		t.Fatalf("restored rows differ:\nwant %v\ngot  %v", before, got)
 	}
 }
 
@@ -176,17 +222,21 @@ func TestRestoreRefusesBadArchives(t *testing.T) {
 	goodBytes, _ := os.ReadFile(good)
 	corrupt := filepath.Join(dir, "corrupt.tar.gz")
 	os.WriteFile(corrupt, goodBytes[:len(goodBytes)/2], 0600) // truncated
+	badsum := filepath.Join(dir, "badsum.tar.gz")
+	badTail := append([]byte(nil), goodBytes...) // intact tar, corrupt gzip trailer (CRC32 field)
+	badTail[len(badTail)-5] ^= 0xff
+	os.WriteFile(badsum, badTail, 0600)
 	garbage := filepath.Join(dir, "garbage.tar.gz")
 	os.WriteFile(garbage, []byte("not an archive"), 0600)
-	for name, p := range map[string]string{"mismatch": mismatch, "corrupt": corrupt, "garbage": garbage} {
-		files := len(backupFiles(backupDir()))
+	for name, p := range map[string]string{"mismatch": mismatch, "corrupt": corrupt, "badsum": badsum, "garbage": garbage} {
+		files := len(backupFiles(backupDir(), false))
 		if _, err := restoreLocked(context.Background(), db, p); !errors.Is(err, errInvalid) {
 			t.Errorf("%s: want errInvalid, got %v", name, err)
 		}
 		if got := dumpRows(t, db); !reflect.DeepEqual(before, got) {
 			t.Errorf("%s: data changed", name)
 		}
-		if len(backupFiles(backupDir())) != files {
+		if len(backupFiles(backupDir(), false)) != files {
 			t.Errorf("%s: a safety backup was taken before validation passed", name)
 		}
 	}
@@ -258,8 +308,8 @@ func TestBackupAPI(t *testing.T) {
 	if got := dumpRows(t, db); !reflect.DeepEqual(want, got) {
 		t.Fatal("restore by name did not bring the rows back")
 	}
-	if n := len(backupFiles(backupDir())); n != 2 { // original + pre-restore
-		t.Fatalf("want a pre-restore backup, files: %v", backupFiles(backupDir()))
+	if n := len(backupFiles(backupDir(), false)); n != 2 { // original + pre-restore
+		t.Fatalf("want a pre-restore backup, files: %v", backupFiles(backupDir(), false))
 	}
 
 	// Upload restore through the handler.
