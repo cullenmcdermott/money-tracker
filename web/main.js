@@ -1299,12 +1299,12 @@ function plan() {
     <div class="pstats">
       <div><span>Included assets now</span><b>${r10k(nowV)}</b></div>
       <div><span>At retirement (${ra})</span><b>${r10k(at(P, ra))}</b>${changed ? `<small>Your data: ${r10k(at(Dp, D.defaults.retire_age))}</small>` : ''}</div>
-      <div><span>Lasts to ${end} in</span><b class="${chanceCls(P.chance)}">${pct(P.chance)} of markets</b>${changed ? `<small>Your data: ${pct(Dp.chance)}</small>` : ''}</div>
+      <div><span>Lasts to ${end} in</span><b class="${chanceCls(P.chance)}">${pct(P.chance)} of markets</b>${changed ? `<small>Your data: ${pct(Dp.chance)}</small>` : ''}<small>Swings ±${Math.round(P.swing * 100)}% a year, from your holdings</small></div>
       <div><span>In a steady market</span><b>${lasts(P)}</b>${changed ? `<small>Your data: ${lasts(Dp)}</small>` : ''}</div>
     </div>
     ${planChart(P, changed ? Dp : null, ra, v)}
-    <div class="legend"><span><i style="background:var(--income)"></i>${changed ? (dirty ? 'With your changes (not saved)' : 'Your plan') : 'From your data'}, steady market</span>${changed ? '<span><i class="dash"></i>From your data</span>' : ''}<span><i class="dash low"></i>A poor market: 1 in 10 do worse</span><span>Shaded: retirement</span><span style="color:var(--spend)">Events</span><span style="color:var(--cat-x2)">Goals</span></div>
-    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 500 possible markets with swings like a mostly-stock portfolio. Aim for 80% or more. Taxes are flat (taxable 12%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
+    <div class="legend"><span><i style="background:var(--income)"></i>${changed ? (dirty ? 'With your changes (not saved)' : 'Your plan') : 'From your data'}, steady market</span>${changed ? '<span><i class="dash"></i>From your data</span>' : ''}<span><i class="dash low"></i>A poor market: 1 in 10 markets end up below this each year</span><span>Shaded: retirement</span><span style="color:var(--spend)">Events</span><span style="color:var(--cat-x2)">Goals</span></div>
+    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 5,000 possible markets with a ±${Math.round(P.swing * 100)}% yearly swing taken from your holdings. Aim for 80% or more. Taxes are flat (taxable 12%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
   </section>
   <section class="panel" style="margin-top:16px"><div class="phead"><h2>Your numbers</h2>
     ${dirty ? `<div class="frow" style="margin:0"><button class="btn" data-act="plankeep" ${PL.busy ? 'disabled' : ''}>Keep these changes</button><button class="btn ghost" data-act="planundo">Undo changes</button></div>` : changed ? '<button class="linkbtn" data-act="planalldata">Use all my data again</button>' : ''}</div>

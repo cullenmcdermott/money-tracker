@@ -66,7 +66,7 @@ func TestPlanBaseline(t *testing.T) {
 			('int','sav','2026-05-31',15000,'INTEREST PAYMENT')`); err != nil {
 		t.Fatal(err)
 	}
-	b, err := a.planBaseline(context.Background(), today)
+	b, err := a.planProjectionBaseline(context.Background(), today)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,6 +408,7 @@ func TestResolvePlan(t *testing.T) {
 		{ID: "card", Include: false, Bucket: "cash", Balance: -300},
 	}, IncomeSources: []planSource{{Name: "PAYROLL", Amount: 4800000}, {Name: "OLD JOB", Amount: 1200000, Stopped: true}}}
 	growth, off := 5.0, false
+	on := true
 	spend := int64(250000)
 	doc := planDoc{BirthYear: 1985, Spending: &spend, Accounts: map[string]planAccountDoc{"k": {Growth: &growth}, "chk": {Include: &off}, "gone": {Include: &off}}}
 	jan1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -459,6 +460,29 @@ func TestResolvePlan(t *testing.T) {
 	if e := resolvePlan(doc, base, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)).Elapsed; e != 274.0/365 {
 		t.Errorf("October 2 elapsed = %v", e)
 	}
+	// The market swing is weighted over the included accounts' holdings: k's $2,000 of bonds and ira's $2,000 of
+	// US stock is 12%; with the stock account left out, only the bonds' 6% is left.
+	base.allocs = map[string]allocation{"k": {Bonds: 200000}, "ira": {USStock: 200000}}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.12) > 1e-9 {
+		t.Errorf("swing = %v, want 0.12", got)
+	}
+	leftOut := false
+	doc.Accounts["ira"] = planAccountDoc{Include: &leftOut}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.06) > 1e-9 {
+		t.Errorf("swing without the stock account = %v, want 0.06", got)
+	}
+	// The part of a balance the holdings don't cover counts as stock, like unclassified: an investment
+	// account whose brokerage sends no holdings gives 0.18, not 0.
+	base.allocs = nil
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.18) > 1e-9 {
+		t.Errorf("swing with no holdings = %v, want 0.18", got)
+	}
+	// Cash accounts don't swing: with only the bank savings chk included, the all-cash plan has no swing.
+	k, ira := planAccountDoc{Include: &leftOut}, planAccountDoc{Include: &leftOut}
+	doc.Accounts["k"], doc.Accounts["ira"], doc.Accounts["chk"] = k, ira, planAccountDoc{Include: &on}
+	if got := resolvePlan(doc, base, jan1).Swing; got != 0 {
+		t.Errorf("all-cash swing = %v, want 0", got)
+	}
 }
 
 func TestSSFactor(t *testing.T) {
@@ -473,7 +497,7 @@ func TestSSFactor(t *testing.T) {
 // lasts in some paths; the same plan gives the same answer every time.
 func TestMarketRuns(t *testing.T) {
 	in := planCase(46, projAccount{ID: "b", Bucket: "taxable", Balance: 500000000, Growth: 6})
-	in.EndAge, in.Spending, in.Inflation = 90, 200000, 3
+	in.EndAge, in.Spending, in.Inflation, in.Swing = 90, 200000, 3, 0.12
 	if c, low := marketRuns(in); c != 1 || len(low) != 45 {
 		t.Errorf("rich: chance %v, %d years", c, len(low))
 	}
@@ -492,6 +516,24 @@ func TestMarketRuns(t *testing.T) {
 	}
 	if c2, _ := marketRuns(in); c2 != c {
 		t.Errorf("not repeatable: %v then %v", c, c2)
+	}
+}
+
+// The plan's market swing comes from the allocation: stock (US and international) at 18%, bonds at 6% and cash
+// at 0, weighted by value; unclassified and "other" holdings count as stock, and an all-cash plan has no swing.
+func TestMarketSwing(t *testing.T) {
+	for al, want := range map[allocation]float64{
+		{}:                                   0,    // no holdings at all
+		{Cash: 1000000}:                      0,    // all cash
+		{USStock: 500000, IntlStock: 500000}: 0.18, // all stock
+		{Bonds: 1000000}:                     0.06, // all bonds
+		{Unclassified: 1000000}:              0.18, // unclassified counts as stock
+		{Other: 1000000}:                     0.18, // other counts as stock
+		{USStock: 250000, IntlStock: 250000, Bonds: 500000}: 0.12, // half stock, half bonds
+	} {
+		if got := marketSwing(al); math.Abs(got-want) > 1e-9 {
+			t.Errorf("%+v: swing %v, want %v", al, got, want)
+		}
 	}
 }
 
