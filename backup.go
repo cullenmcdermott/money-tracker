@@ -31,7 +31,7 @@ import (
 )
 
 // backupTables is in foreign-key order (parents first). TestBackupCoversAllTables fails if a migration adds a table missing here.
-var backupTables = []string{"items", "accounts", "balances", "transactions", "rules", "merchants", "simplefin_requests", "jev_suggestions", "jev_usage", "holdings", "recurring_marks", "alerts", "merchant_locations", "fund_classes", "plan", "plan_snapshots", "goals", "goal_accounts", "invest_settings"}
+var backupTables = []string{"items", "accounts", "balances", "transactions", "rules", "merchants", "simplefin_requests", "jev_suggestions", "jev_usage", "holdings", "holdings_history", "recurring_marks", "alerts", "merchant_locations", "fund_classes", "plan", "plan_snapshots", "goals", "goal_accounts", "invest_settings"}
 
 // backupName matches every file we write (nightly, on demand, and the safety copy taken before a restore).
 var backupName = regexp.MustCompile(`^money-\d{8}T\d{6}Z(-pre-restore)?\.tar\.gz$`)
@@ -348,7 +348,8 @@ func walkArchive(path string, fn func(name string, r io.Reader) error) error {
 }
 
 // validateArchive checks everything that can be checked without touching the database contents: the archive parses
-// end to end, the manifest comes first, only known table files follow in FK order, and the schema matches.
+// end to end, the manifest comes first, only known table files follow in FK order, and the schema matches. An
+// archive older than a table it predates may omit that table's file; it restores as empty.
 func validateArchive(ctx context.Context, db *sql.DB, path string) error {
 	var m backupManifest
 	var order []string
@@ -379,15 +380,27 @@ func validateArchive(ctx context.Context, db *sql.DB, path string) error {
 	if m.Format == 0 {
 		return fmt.Errorf("%w: manifest.json missing", errInvalid)
 	}
-	if !equal(order, backupTables) {
-		return fmt.Errorf("%w: tables are %v, want %v", errInvalid, order, backupTables)
-	}
 	cur, err := schemaVersion(ctx, db)
 	if err != nil {
 		return err
 	}
-	if m.SchemaVersion != cur {
+	if m.SchemaVersion > cur {
 		return fmt.Errorf("%w: backup is schema version %d but the database is at %d", errInvalid, m.SchemaVersion, cur)
+	}
+	have := make(map[string]bool, len(order))
+	for _, t := range order {
+		have[t] = true
+	}
+	// The files may skip tables the backup predates, but whatever is there must keep backupTables' order.
+	i := 0
+	for _, t := range order {
+		for i < len(backupTables) && backupTables[i] != t {
+			i++
+		}
+		if i == len(backupTables) {
+			return fmt.Errorf("%w: tables are %v, want them in the order of %v", errInvalid, order, backupTables)
+		}
+		i++
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -395,6 +408,9 @@ func validateArchive(ctx context.Context, db *sql.DB, path string) error {
 	}
 	defer conn.Close()
 	for _, t := range backupTables {
+		if !have[t] {
+			continue
+		}
 		cols, _, err := tableColumns(ctx, conn, t)
 		if err != nil {
 			return err

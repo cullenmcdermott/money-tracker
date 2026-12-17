@@ -32,7 +32,8 @@ const simplefinItemID = "simplefin"
 type simplefinClient struct {
 	client    *http.Client
 	accessURL string
-	progress  *syncProgress // nil in tests that don't watch it
+	progress  *syncProgress    // nil in tests that don't watch it
+	now       func() time.Time // nil = time.Now, so tests can simulate later sync days
 }
 
 // syncProgress is the running sync's current step, polled by the Settings page. Its methods are no-ops on nil.
@@ -334,6 +335,9 @@ func spendSimplefinRequest(ctx context.Context, db *sql.DB) error {
 
 func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, accessURL string) (string, error) {
 	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now().UTC()
+	}
 	today := now.Truncate(24 * time.Hour)
 	end := now.Add(24 * time.Hour)
 	floor := now.Add(-89 * 24 * time.Hour)
@@ -534,6 +538,16 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 		}
 		for _, h := range account.Holdings {
 			if _, err := dbtx.ExecContext(ctx, `INSERT INTO holdings(account_id,raw) VALUES($1,$2)`, accountID, string(h)); err != nil {
+				return "", err
+			}
+		}
+		// The day's history keeps the last sync's array; an account that sends no holdings gets no row.
+		if len(account.Holdings) > 0 {
+			raw, err := json.Marshal(account.Holdings)
+			if err != nil {
+				return "", err
+			}
+			if _, err := dbtx.ExecContext(ctx, `INSERT INTO holdings_history(account_id,date,holdings) VALUES($1,$2,$3) ON CONFLICT(account_id,date) DO UPDATE SET holdings=excluded.holdings`, accountID, today.Format("2006-01-02"), raw); err != nil {
 				return "", err
 			}
 		}
