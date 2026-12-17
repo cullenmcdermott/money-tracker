@@ -135,18 +135,28 @@ func detectPace(txs []alertTx, today time.Time) []alertCandidate {
 		if !ok {
 			continue
 		}
-		soFar, byNow, usual := paceStats(txs, cat, today)
-		if usual < alertPaceMin || soFar*4 < byNow*5 || soFar-byNow < alertPaceOver {
+		reason, ok := paceRule(paceStats(txs, cat, today))
+		if !ok {
 			continue
 		}
-		band := "25–50%"
-		if soFar*2 > byNow*3 {
-			band = "over 50%"
-		}
-		out = append(out, alertCandidate{kind: "pace", key: today.Format("2006-01") + ":" + cat, reasons: []string{"Spending so far is " + band + " above the usual by this day of the month"}})
+		out = append(out, alertCandidate{kind: "pace", key: today.Format("2006-01") + ":" + cat, reasons: []string{reason}})
 	}
 	slices.SortFunc(out, func(a, b alertCandidate) int { return strings.Compare(a.key, b.key) })
 	return out
+}
+
+// paceRule is the alert threshold: spending so far at least 25% (and alertPaceOver) above the usual through the
+// same day of the last 3 months, and words how far over. detectPace raises alerts on it, and openAlerts
+// re-checks the stored ones with it.
+func paceRule(soFar, byNow, usual int64) (string, bool) {
+	if usual < alertPaceMin || soFar*4 < byNow*5 || soFar-byNow < alertPaceOver {
+		return "", false
+	}
+	band := "25–50%"
+	if soFar*2 > byNow*3 {
+		band = "over 50%"
+	}
+	return "Spending so far is " + band + " above the usual by this day of the month", true
 }
 
 // paceStats is one category's spending in day's month through day, the 3 months before's average through the same
@@ -438,7 +448,8 @@ type alertView struct {
 	Usual      int64  `json:"usual,omitempty"`
 }
 
-// openAlerts lists alerts not yet marked fine, newest first.
+// openAlerts lists alerts not yet marked fine, newest first. Pace alerts are re-checked against the recomputed
+// figures and left out once they no longer apply; the stored rows stay, so a dismissal keeps its place.
 func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, error) {
 	minConfidence := 0.5
 	if a.jev != nil {
@@ -484,24 +495,32 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 		return nil, err
 	}
 	rows.Close()
+	// A pace alert speaks only for the month it was raised in, and only while the recomputed figures still meet
+	// the rule, worded from those figures.
 	var txs []alertTx
-	for i, v := range out {
-		if v.Kind != "pace" {
-			continue
-		}
-		if txs == nil {
-			if txs, err = a.alertTxs(ctx); err != nil {
-				return nil, err
+	open := out[:0]
+	for _, v := range out {
+		if v.Kind == "pace" {
+			if txs == nil {
+				if txs, err = a.alertTxs(ctx); err != nil {
+					return nil, err
+				}
 			}
+			month, _ := time.Parse("2006-01", v.Month)
+			if month.Before(firstOfMonth(today)) {
+				continue
+			}
+			soFar, byNow, usual := paceStats(txs, v.Category, today)
+			reason, ok := paceRule(soFar, byNow, usual)
+			if !ok {
+				continue
+			}
+			v.SoFar, v.UsualByNow, v.Usual = soFar, byNow, usual
+			v.Reasons = []string{reason}
 		}
-		month, _ := time.Parse("2006-01", v.Month)
-		day := month.AddDate(0, 1, -1) // a past month's alert shows the whole month
-		if today.Before(day) {
-			day = today
-		}
-		out[i].SoFar, out[i].UsualByNow, out[i].Usual = paceStats(txs, v.Category, day)
+		open = append(open, v)
 	}
-	return out, nil
+	return open, nil
 }
 
 func txView(c [6]sql.NullString) *alertTxView {
