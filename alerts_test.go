@@ -472,6 +472,45 @@ func TestAlertsMergedPerCharge(t *testing.T) {
 	if all, _ = a.openAlerts(context.Background(), today); len(all) != 0 {
 		t.Errorf("open after dismissing = %+v", all)
 	}
+	// Undo reopens every alert on the charge, not just the one asked about.
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 2 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	// Dismissing a group holding an away alert records the merchant's described place as its base, and undo
+	// forgets it again.
+	a.addCharge(t, "beach shop", "2026-09-14", "BEACH SHOP MIAMI FL", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 2 {
+		t.Fatalf("open after the beach charge = %+v", all)
+	}
+	var beach alertView
+	for _, w := range all {
+		if w.Tx != nil && w.Tx.ID == "beach shop" {
+			beach = w
+		}
+	}
+	if beach.Tx == nil || len(beach.Reasons) != 3 {
+		t.Fatalf("beach shop entry = %+v", beach)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), map[string]any{}, 200, nil)
+	var base bool
+	if err := a.db.QueryRow(`SELECT base FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&base); err != nil || !base {
+		t.Errorf("location after dismissing the group = %v %v", base, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 1 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 5 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT count(*) FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("locations after undo = %d %v", n, err)
+	}
 }
 
 func TestAlertsAPI(t *testing.T) {

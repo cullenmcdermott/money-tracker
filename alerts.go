@@ -563,6 +563,15 @@ func mergeAlerts(in []alertView) []alertView {
 		at[v.Tx.ID] = len(out)
 		out = append(out, v)
 	}
+	// Merging keeps the first row's place in the listing, and a merged verdict can now read "normal";
+	// re-sort so those still come after the rest.
+	norm := func(v alertView) int {
+		if v.Jev == "normal" {
+			return 1
+		}
+		return 0
+	}
+	slices.SortStableFunc(out, func(x, y alertView) int { return norm(x) - norm(y) })
 	return out
 }
 
