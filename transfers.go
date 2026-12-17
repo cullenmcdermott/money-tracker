@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -44,6 +45,25 @@ func notATransferSide(tx, acct string) string {
 				AND o.date=%[1]s.date AND o.name=%[1]s.name AND o.amount=-%[1]s.amount))))`, tx, acct)
 }
 
+// unpairRoutes serves undoing a wrong transfer match: DELETE clears transfer_id on both rows and sets
+// no_transfer, so matchTransfers never pairs them again.
+func (a *app) unpairRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("DELETE /api/transactions/{id}/transfer", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		result, err := a.db.ExecContext(r.Context(), `WITH target AS (SELECT transfer_id FROM transactions WHERE id=$1 AND transfer_id IS NOT NULL)
+			UPDATE transactions SET transfer_id=NULL,no_transfer=true WHERE id=$1 OR id=(SELECT transfer_id FROM target)`, id)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			jsonResponse(w, 404, map[string]string{"error": "transaction is not a matched transfer"})
+			return
+		}
+		jsonResponse(w, 200, map[string]any{"id": id, "transfer": false})
+	})
+}
+
 // matchTransfers pairs transactions that move money between own accounts and sets their transfer_id.
 func matchTransfers(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE transactions t SET transfer_id=NULL
@@ -62,7 +82,7 @@ func matchTransfers(ctx context.Context, tx *sql.Tx) error {
 	// ponytail: scan all unmatched transactions; limit to recent dates if personal-scale history makes sync slow.
 	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.account_id,t.date,t.amount FROM transactions t
 		JOIN accounts a ON a.id=t.account_id
-		WHERE NOT t.pending AND t.transfer_id IS NULL AND NOT `+notATransferSide("t", "a")+` ORDER BY t.date,t.id`)
+		WHERE NOT t.pending AND t.transfer_id IS NULL AND NOT t.no_transfer AND NOT `+notATransferSide("t", "a")+` ORDER BY t.date,t.id`)
 	if err != nil {
 		return err
 	}
