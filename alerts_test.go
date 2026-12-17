@@ -399,6 +399,7 @@ func TestAlertsAPI(t *testing.T) {
 	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
 	a.jev = nil
 	a.addCharge(t, "sofa", "2026-09-15", "FURNITURE CO", 34000)
+	a.addCharge(t, "lamp", "2026-09-16", "LAMP STORE", 45000)
 	a.addCharge(t, "shop", "2026-09-10", "BEACH SHOP MIAMI FL", 3000)
 	for _, m := range []string{"2026-06", "2026-07", "2026-08"} {
 		if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES($1,'a',$2,-60000,'BISTRO','Dining')`, "d"+m, m+"-10"); err != nil {
@@ -411,7 +412,10 @@ func TestAlertsAPI(t *testing.T) {
 	if err := a.detectAlerts(context.Background(), today); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='normal',jev_confidence=0.9 WHERE kind='new_merchant'`); err != nil {
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='suspicious',jev_confidence=0.9 WHERE transaction_id='sofa'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='normal',jev_confidence=0.9 WHERE transaction_id='lamp'`); err != nil {
 		t.Fatal(err)
 	}
 	all, err := a.openAlerts(context.Background(), today)
@@ -420,16 +424,36 @@ func TestAlertsAPI(t *testing.T) {
 	}
 	by := map[string]alertView{}
 	for _, v := range all {
-		by[v.Kind] = v
+		if v.Tx != nil {
+			by[v.Tx.ID] = v
+		} else {
+			by[v.Kind] = v
+		}
 	}
-	if v := by["new_merchant"]; !v.Checked || v.Tx == nil || v.Tx.Amount != 34000 || v.Tx.Account != "Secret Card Name" || v.Tx.Date != "2026-09-15" {
-		t.Errorf("new merchant = %+v", v)
+	if v := by["sofa"]; v.Jev != "suspicious" || v.Tx == nil || v.Tx.Amount != 34000 || v.Tx.Account != "Secret Card Name" || v.Tx.Date != "2026-09-15" {
+		t.Errorf("suspicious charge = %+v", v)
+	}
+	// The confident "normal" verdict is newer than the suspicious one, yet listed after it, and nothing is hidden.
+	if v := by["lamp"]; v.Jev != "normal" || v.Tx == nil || v.Tx.Amount != 45000 {
+		t.Errorf("normal charge = %+v", v)
+	}
+	var sofaAt, lampAt = -1, -1
+	for i, v := range all {
+		if v.Tx != nil && v.Tx.ID == "sofa" {
+			sofaAt = i
+		}
+		if v.Tx != nil && v.Tx.ID == "lamp" {
+			lampAt = i
+		}
+	}
+	if sofaAt < 0 || lampAt <= sofaAt {
+		t.Errorf("a normal verdict listed after a suspicious one: sofa at %d, lamp at %d, all = %+v", sofaAt, lampAt, all)
 	}
 	if v := by["pace"]; v.Category != "Dining" || v.Month != "2026-09" || v.SoFar != 100000 || v.UsualByNow != 60000 || v.Usual != 60000 {
 		t.Errorf("pace = %+v", v)
 	}
-	away := by["away"]
-	if away.Tx == nil || away.Tx.ID != "shop" || away.Checked {
+	away := by["shop"]
+	if away.Tx == nil || away.Tx.ID != "shop" {
 		t.Fatalf("away = %+v, all = %+v", away, all)
 	}
 
@@ -437,6 +461,11 @@ func TestAlertsAPI(t *testing.T) {
 	var list []alertView
 	before := len(all) // the GET route judges against the real clock, so the counts below use this snapshot
 	a.call(t, "GET", "/api/alerts", nil, 200, &list)
+	raw := httptest.NewRecorder()
+	a.routes().ServeHTTP(raw, httptest.NewRequest("GET", "/api/alerts", nil))
+	if strings.Contains(raw.Body.String(), `"checked"`) || !strings.Contains(raw.Body.String(), `"jev":"normal"`) {
+		t.Errorf("alerts response = %s", raw.Body.String())
+	}
 	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", away.ID), map[string]any{}, 200, nil)
 	a.call(t, "POST", "/api/alerts/999999/dismiss", map[string]any{}, 404, nil)
 	var base bool

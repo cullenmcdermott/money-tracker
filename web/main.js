@@ -504,7 +504,7 @@ function transactions() {
   const F = state.f
   const catOpts = [...D.cats]; if (F.cat !== 'all' && F.cat !== '__none' && !catOpts.includes(F.cat)) catOpts.push(F.cat)
   const flowTag = F.flow ? `<button class="btn ghost sm flowtag" data-act="unflow">${F.flow === 'in' ? 'Money in only' : 'Money out only'} ${icon('x', 14)}</button>` : ''
-  return `${banner()}<div class="pagehead"><h1>Transactions</h1><span class="muted" id="txcount"></span><a class="btn ghost sm" href="#alerts" style="margin-left:auto">Alerts${openAl().length ? ` (${openAl().length})` : ''}</a><a class="btn ghost sm" href="#review">Review by merchant ${icon('arrow', 14)}</a></div>
+  return `${banner()}<div class="pagehead"><h1>Transactions</h1><span class="muted" id="txcount"></span><a class="btn ghost sm" href="#alerts" style="margin-left:auto">Alerts${(D.alerts || []).length ? ` (${(D.alerts || []).length})` : ''}</a><a class="btn ghost sm" href="#review">Review by merchant ${icon('arrow', 14)}</a></div>
   <div class="filters">
    <select data-f="month" aria-label="Month"><option value="all">All months</option>${F.month.includes('..') ? `<option value="${F.month}" selected>${esc(rangeLabel(monthsBetween(...F.month.split('..'))))}</option>` : ''}${YEARS.map(y => `<option value="${y}" ${F.month === String(y) ? 'selected' : ''}>All of ${y}</option>`).join('')}${[...MONTHS].reverse().map(m => `<option value="${m}" ${F.month === m ? 'selected' : ''}>${mName(m)}</option>`).join('')}</select>
    <select data-f="cat" aria-label="Category"><option value="all">All categories</option><option value="__none" ${F.cat === '__none' ? 'selected' : ''}>Uncategorized</option>${catOpts.map(c => `<option value="${esc(c)}" ${F.cat === c ? 'selected' : ''}>${esc(catName(c))}</option>`).join('')}</select>
@@ -723,12 +723,11 @@ function loadAlerts() {
   inflight.add('al')
   api('/alerts').then(v => { D.alerts = v }, e => { state.perr.al = e.message }).finally(() => { inflight.delete('al'); if (state.view === 'alerts' || state.view === 'overview') render() })
 }
-const openAl = () => (D.alerts || []).filter(a => !a.checked)
 // A usual-by-now of 0 leaves the ratio unbounded; the card then just says "above usual".
 const above = a => a.usual_by_now ? ` ${Math.round((a.so_far / a.usual_by_now - 1) * 100)}%` : ''
-// One line for the Overview: the newest charge by name, or the categories running high.
+// One line for the Overview: the newest charge Jev didn't call normal by name, or the categories running high.
 function alertLine() {
-  const open = openAl(); if (!open.length) return ''
+  const open = D.alerts || []; if (!open.length) return ''
   const top = open.find(a => a.tx), v = top && AL_JEV[top.jev]
   const text = top ? `${usd2(top.tx.amount)} at ${esc(top.tx.merchant)}${v ? ` (Jev says ${v[0]})` : ''}${open.length > 1 ? `, and ${open.length - 1} more, are worth a look.` : ' is worth a look.'}`
     : open.length > 1 ? `${open.length} spending categories are running high.` : `${esc(catName(open[0].category))} spending is running high.`
@@ -758,12 +757,10 @@ function alerts() {
     ${v ? `<p class="verdict v-${a.jev}">${v[1]}</p>` : ''}
     <div class="aacts"><button class="btn ghost sm" data-act="alfine" data-i="${i}">Looks fine</button><button class="btn ghost sm" data-act="altx" data-i="${i}">Open transaction</button></div></article>`
   }
-  const open = openAl(), checked = A.filter(a => a.checked)
+  const open = A
   return `${head}
   <p class="sub">Charges worth a second look, found after each sync from your own history. Mark the ones you recognize as fine; they won't come back. <a href="#transactions">Back to Transactions</a></p>
-  ${open.length ? `<div class="agrid">${open.map(card).join('')}</div>` : '<section class="panel"><div class="empty">Nothing to look at. New alerts show up here after a sync.</div></section>'}
-  ${checked.length ? `<p class="need"><button class="linkbtn" data-act="alchecked" aria-expanded="${!!state.alChecked}">${state.alChecked ? 'Hide' : 'Show'} ${checked.length} checked by Jev</button></p>` : ''}
-  ${state.alChecked && checked.length ? `<h2 class="asec">Checked, looked normal</h2><div class="agrid">${checked.map(card).join('')}</div>` : ''}`
+  ${open.length ? `<div class="agrid">${open.map(card).join('')}</div>` : '<section class="panel"><div class="empty">Nothing to look at. New alerts show up here after a sync.</div></section>'}`
 }
 
 /* ---------- Investments (#investments): where each investment account's change came from ---------- */
@@ -1939,7 +1936,6 @@ document.addEventListener('click', e => {
   else if (a === 'rechidden') { state.recHidden = !state.recHidden; render() }
   else if (a === 'retryrec') { delete state.perr.rec; render() }
   else if (a === 'retryal') { delete state.perr.al; render() }
-  else if (a === 'alchecked') { state.alChecked = !state.alChecked; render() }
   else if (a === 'altx') { const t = D.alerts[+d.i].tx; state.f = { ...blankF(), month: t.date.slice(0, 7), q: t.description }; go('transactions') }
   else if (a === 'alcat') { const p = D.alerts[+d.i]; state.f = { ...blankF(), month: p.month, cat: p.category }; go('transactions') }
   else if (a === 'alfine') {

@@ -959,6 +959,23 @@ func runPlan(d planDoc, b planBaseline, today time.Time) planProjection {
 	return planProjection{years, runOut, chance, low, incomeFromSources(d, b), in.Stock, in.SS, in.Elapsed}
 }
 
+// savedPlan returns the owner's saved plan document; ok is false when no plan is saved.
+func (a *app) savedPlan(ctx context.Context) (planDoc, bool, error) {
+	var raw []byte
+	err := a.db.QueryRowContext(ctx, `SELECT doc FROM plan WHERE id=1`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return planDoc{}, false, nil
+	}
+	if err != nil {
+		return planDoc{}, false, err
+	}
+	var d planDoc
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return planDoc{}, false, err
+	}
+	return d, true, nil
+}
+
 func (a *app) planRoutes(mux *http.ServeMux) {
 	view := func(w http.ResponseWriter, r *http.Request) {
 		today := a.clock()
@@ -968,18 +985,10 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 			return
 		}
 		out := map[string]any{"doc": nil, "baseline": b, "defaults": planDefault, "projection": nil, "data_projection": nil}
-		var raw []byte
-		switch err := a.db.QueryRowContext(r.Context(), `SELECT doc FROM plan WHERE id=1`).Scan(&raw); {
-		case err == sql.ErrNoRows:
-		case err != nil:
+		if d, ok, err := a.savedPlan(r.Context()); err != nil {
 			apiError(w, err)
 			return
-		default:
-			var d planDoc
-			if err := json.Unmarshal(raw, &d); err != nil {
-				apiError(w, err)
-				return
-			}
+		} else if ok {
 			out["doc"], out["projection"], out["data_projection"] = d, runPlan(d, b, today), runPlan(d.dataOnly(), b, today)
 		}
 		jsonResponse(w, 200, out)
@@ -1075,16 +1084,35 @@ func (g goalInput) validate() error {
 
 // planSpending is the monthly spending the plan uses: the owner's figure if they set one, else the data's.
 func (a *app) planSpending(ctx context.Context, b planBaseline) (int64, error) {
-	var raw []byte
-	err := a.db.QueryRowContext(ctx, `SELECT doc FROM plan WHERE id=1`).Scan(&raw)
-	if err == sql.ErrNoRows {
-		return b.Spending, nil
+	d, ok, err := a.savedPlan(ctx)
+	if err != nil || !ok {
+		return b.Spending, err
 	}
-	var d planDoc
-	if err == nil {
-		err = json.Unmarshal(raw, &d)
+	return or(d.Spending, b.Spending), nil
+}
+
+// snapshotPlan saves the Plan's projection for the current month after a sync: the owner's saved document, the
+// resolved inputs the projection ran with, and the yearly path GET /api/plan shows, without the market
+// simulation. A month is never overwritten; nothing is stored while the plan can't be projected (no saved plan,
+// or no birth year). Failures are the caller's to log; the sync never fails over one.
+func (a *app) snapshotPlan(ctx context.Context) error {
+	d, ok, err := a.savedPlan(ctx)
+	if err != nil || !ok || d.BirthYear == 0 {
+		return err
 	}
-	return or(d.Spending, b.Spending), err
+	today := a.clock()
+	b, err := a.planBaseline(ctx, today)
+	if err != nil {
+		return err
+	}
+	in := resolvePlan(d, b, today)
+	years, _ := project(in)
+	doc, _ := json.Marshal(d)
+	inputs, _ := json.Marshal(in)
+	path, _ := json.Marshal(years)
+	_, err = a.db.ExecContext(ctx, `INSERT INTO plan_snapshots(month,doc,inputs,years) VALUES($1,$2,$3,$4) ON CONFLICT(month) DO NOTHING`,
+		today.Format("2006-01"), doc, inputs, path)
+	return err
 }
 
 func (a *app) goals(ctx context.Context, today time.Time) ([]goalView, error) {

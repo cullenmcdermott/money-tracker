@@ -110,3 +110,46 @@ func TestFundLookups(t *testing.T) {
 		}
 	}
 }
+
+// TestFundLookupBadHref keeps the sync going when a filing link has no absolute path: the fund stays unclassified.
+func TestFundLookupBadHref(t *testing.T) {
+	a := holdingsApp(t)
+	if _, err := a.db.Exec(`INSERT INTO holdings(account_id,raw) VALUES
+		('ira','{"symbol":"ABCDX","shares":"10","market_value":"1000"}')`); err != nil {
+		t.Fatal(err)
+	}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/company_tickers_mf.json":
+			fmt.Fprint(w, `{"fields":["cik","seriesId","classId","symbol"],"data":[[1001,"S000000001","C000000001","ABCDX"]]}`)
+		case "/files/company_tickers.json":
+			fmt.Fprint(w, `{}`)
+		case "/cgi-bin/browse-edgar":
+			fmt.Fprintf(w, `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+				<entry><content type="text/xml"><filing-date>2026-08-27</filing-date><filing-href>nopath</filing-href></content></entry>
+				</feed>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	old := secBase
+	secBase = srv.URL
+	t.Cleanup(func() { secBase = old })
+	sec.Lock()
+	sec.at, sec.series, sec.stocks = time.Time{}, nil, nil
+	sec.Unlock()
+
+	t.Setenv("SEC_USER_AGENT", "Example Owner owner@example.test")
+	if err := a.fundLookups(context.Background()); err != nil {
+		t.Fatalf("bad filing link stopped the sync: %v", err)
+	}
+	classes, err := a.fundClasses(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := classes["ABCDX"]; ok {
+		t.Errorf("ABCDX = %+v, want unclassified", c)
+	}
+}
