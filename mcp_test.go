@@ -105,3 +105,61 @@ func TestMCP(t *testing.T) {
 		t.Fatalf("expired token accepted: %d", rec.Code)
 	}
 }
+
+// The read-only MCP token is accepted only for the paths mcpGetDoc lists; anything else, including path tricks,
+// is refused with 403. A signed-in browser session is unaffected.
+func TestMCPTokenPaths(t *testing.T) {
+	e := setup(t, nil)
+	e.login(t, "/", nil)
+	tok := e.a.seal(mcpToken, session{Sub: "u1", Email: "me@example.com", Exp: time.Now().Add(time.Hour).Unix()})
+	bearer := []string{"Authorization", "Bearer " + tok}
+	anon := &browser{h: e.b.h, cookies: map[string]*http.Cookie{}}
+	if rec := anon.do("GET", "/api/accounts", bearer...); rec.Code != 200 {
+		t.Fatalf("token on an allowed path: %d", rec.Code)
+	}
+	for _, p := range []string{"/api/suggestions", "/api/accounts/../suggestions", "/api/./suggestions", "/api%2Faccounts%2F..%2Fsuggestions", "/api/transactions/../suggestions"} {
+		if rec := anon.do("GET", p, bearer...); rec.Code != 403 {
+			t.Fatalf("token on %s: %d, want 403", p, rec.Code)
+		}
+	}
+	if rec := e.b.do("GET", "/api/suggestions"); rec.Code != 200 {
+		t.Fatalf("browser session on /api/suggestions: %d", rec.Code)
+	}
+}
+
+// get() checks the same path list before sending, reduces /api/networth to month ends and /api/plan to no yearly
+// table unless asked otherwise, and caps a result at 40,000 characters.
+func TestMCPGetShaping(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/networth":
+			io.WriteString(w, `[{"date":"2026-08-01","total":100},{"date":"2026-08-31","total":200},{"date":"2026-09-02","total":300},{"date":"2026-09-15","total":400}]`)
+		case "/api/plan":
+			io.WriteString(w, `{"projection":{"years":[{"year":2026}],"chance":0.5},"data_projection":{"years":[{"year":2026}]}}`)
+		case "/api/categories":
+			io.WriteString(w, strings.Repeat("x", 50000))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	base, _ := url.Parse(srv.URL)
+	m := &mcpClient{base: base}
+	if _, err := m.get("/api/suggestions"); err == nil || !strings.Contains(err.Error(), "not one of the read-only") {
+		t.Fatalf("suggestions: %v", err)
+	}
+	text, err := m.get("/api/networth")
+	if err != nil || !strings.Contains(text, "2026-08-31") || !strings.Contains(text, "2026-09-15") || strings.Contains(text, "2026-08-01") || strings.Contains(text, "2026-09-02") {
+		t.Fatalf("month ends: %v %q", err, text)
+	}
+	if text, err = m.get("/api/networth?daily=1"); err != nil || strings.Count(text, "2026-") != 4 {
+		t.Fatalf("daily: %v %q", err, text)
+	}
+	if text, err = m.get("/api/plan"); err != nil || strings.Contains(text, "years") || !strings.Contains(text, "chance") {
+		t.Fatalf("plan: %v %q", err, text)
+	}
+	if text, err = m.get("/api/plan?years=1"); err != nil || !strings.Contains(text, "years") {
+		t.Fatalf("plan years: %v %q", err, text)
+	}
+	if text, err = m.get("/api/categories"); err != nil || len(text) > mcpMaxResult+120 || !strings.Contains(text, "truncated") || !strings.Contains(text, "narrower") {
+		t.Fatalf("cap: %v len %d", err, len(text))
+	}
+}

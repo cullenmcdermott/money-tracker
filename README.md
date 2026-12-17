@@ -96,7 +96,7 @@ claude mcp add money -- money-tracker mcp https://money.example.com
 # or: go run . mcp https://money.example.com   (from a checkout)
 ```
 
-The first call opens `<url>/mcp/login` in your browser and signs in as usual. The app then sends a token back to the MCP server on `127.0.0.1`. The token works only for `GET /api/*` and expires with the browser session it came from. It is cached in your user config directory (`money-tracker/mcp-token.json`). Delete that file, or rotate `SESSION_SECRET`, to revoke it. Against `just dev` (sign-in off), no sign-in is needed.
+The first call opens `<url>/mcp/login` in your browser and signs in as usual. The app then sends a token back to the MCP server on `127.0.0.1`. The token works only for `GET` of the documented API paths and expires with the browser session it came from. It is cached in your user config directory (`money-tracker/mcp-token.json`), but deleting that file only signs out that machine: the token itself stays valid until it expires or `SESSION_SECRET` changes. Against `just dev` (sign-in off), no sign-in is needed.
 
 ## Alerts
 
