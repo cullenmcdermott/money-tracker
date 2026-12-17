@@ -3,6 +3,7 @@
 .env.op.auth
 data/
 bin/
+/money-tracker
 web/dist/
 web/node_modules/
 .flox/cache

@@ -87,6 +87,36 @@ const load = (k, path, withTotal) => cache.has(k) ? 0 : api(path, null, withTota
 const ensurePeriod = key => Promise.all([load('c:' + key, '/summary/categories?month=' + key), load('i:' + key, '/summary/income?month=' + key), load('u:' + key, `/transactions?uncategorized=1&month=${key}&limit=1`, true)])
 const periodReady = key => ['c:', 'i:', 'u:'].every(p => cache.has(p + key))
 
+// Recategorizing a transaction, retyping an account or merging merchants moves money between categories and
+// account groups, so every total is stale. refreshTotals marks the core data, the caches and the investments,
+// recurring and alerts lists stale, refetches them behind the numbers already on screen (state.loaded never
+// drops, so the page never flashes back to its loading state) and renders once, keeping the scroll position
+// and any open editor. The views with their own list (transactions, review, merchants) repaint in place
+// instead, because render() would empty them until their refetch lands.
+async function refreshTotals() {
+  INV.data = null
+  // loadCore also clears the caches and nulls recurring and alerts; if it fails, clear them here too so the
+  // refetches below do not short-circuit on the stale cache and repaint the old totals under the error banner.
+  try { await loadCore(); state.err = '' } catch (e) { state.err = e.message; cache.clear(); acctTx.clear(); state.perr = {} }
+  const v = state.view, byM = state.spendBy === 'merchant'
+  try {
+    if (v === 'overview') await ensurePeriod(periodKey())
+    else if (v === 'report') await Promise.all(MONTHS.filter(k => k <= state.month).slice(-12).flatMap(k => [load('c:' + k, '/summary/categories?month=' + k), load('i:' + k, '/summary/income?month=' + k)]))
+    else if (v === 'spending') await Promise.all([periodKey(), ...spendPrior()].map(k => load((byM ? 'm:' : 'c:') + k, `/summary/categories?month=${k}${byM ? '&by=merchant' : ''}`)))
+    else if (v === 'investments') { INV.err = ''; INV.data = await api('/investments?period=' + INV.period) }
+    else if (v === 'recurring') D.recurring = await api('/recurring')
+    else if (v === 'alerts') D.alerts = await api('/alerts')
+    else if (v === 'accounts' && state.open) { try { acctTx.set(state.open, { rows: await api(`/transactions?account_id=${encodeURIComponent(state.open)}&limit=6`) }) } catch (e) { acctTx.set(state.open, { err: e.message }) } }
+    else if (v === 'transactions') await fetchTx('keep') // reload the rows shown; render() would clear the list back to its loading state
+    else if (v === 'merchants') await loadMerchants() // repaint the list in place; render() would empty #mroot until the refetch lands
+    // review keeps its own inbox: rvAccept removes the accepted group in place and rvUndo refetches the list, so this view never renders here
+  } catch { /* a failed refetch: the view's own loader shows its Retry when it runs again */ }
+  // These views repaint in place, so a full render() is skipped; swap the header banner in place instead so a
+  // failed loadCore above is still visible without dropping the list (the banner is the first child of #main).
+  if (v !== 'transactions' && v !== 'review' && v !== 'merchants') render()
+  else if (state.err) { const main = $('#main'), old = main.firstElementChild; if (old?.classList.contains('notice')) old.remove(); const tpl = document.createElement('template'); tpl.innerHTML = banner(); main.prepend(tpl.content) }
+}
+
 /* ---------- flow model ---------- */
 function buildModel(key) {
   const t = totals(periodMonths()), total = Math.max(t.income, t.expense)
@@ -532,9 +562,7 @@ async function applyCat(id, val, always) {
     catch (e) { state.txMsg = { t: e.status === 409 ? `Saved for this transaction. A rule for “${pattern}” already exists; change it under Settings, Rules.` : `Saved for this transaction, but the rule failed: ${e.message}`, err: true } }
   }
   state.editing = null
-  cache.clear(); state.perr = {}
-  api('/categories').then(c => { D.cats = c }).catch(() => {})
-  fetchTx('keep')
+  await refreshTotals()
 }
 
 /* ---------- Accounts ---------- */
@@ -570,8 +598,7 @@ function accounts() {
 }
 async function setAccountType(id, type) {
   state.typeErr = null
-  try { await send('PATCH', '/accounts/' + encodeURIComponent(id), { type }); D.accounts = await api('/accounts'); derive() } catch (e) { state.typeErr = { id, msg: e.message } }
-  render()
+  try { await send('PATCH', '/accounts/' + encodeURIComponent(id), { type }); await refreshTotals() } catch (e) { state.typeErr = { id, msg: e.message }; render() }
 }
 async function openAccount(id) {
   state.open = state.open === id ? null : id
@@ -1665,19 +1692,20 @@ async function rvAccept(id) {
   setTimeout(() => { li?.remove(); if (!R.groups.length) paintReview(); const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''; ($('#rvdone') || $('.grp'))?.focus() }, reduce ? 0 : 240)
   if (next) next.querySelector('.grp')?.focus({ preventScroll: false })
   const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''
-  cache.clear(); state.perr = {}; T.rows = []
-  api('/categories').then(c => { D.cats = c }).catch(() => {})
+  T.rows = []
   const n = u.ids.length
   toast(`${n} ${g.name} transaction${n === 1 ? '' : 's'} set to ${catName(cat)}${remember ? '. Future ones too.' : '.'}`, { undo: () => rvUndo(u) })
+  await refreshTotals()
 }
 async function rvUndo(u) {
   try {
     if (u.remember) await send('POST', '/suggestions/accept', { merchant: u.key, category: '', remember: true })
     else for (const id of u.ids) await send('PATCH', '/transactions/' + encodeURIComponent(id), { category: '' })
   } catch (e) { toast(`Could not undo: ${e.message}`, { err: true }); return }
-  R.done = Math.max(0, R.done - u.ids.length); cache.clear(); state.perr = {}
+  R.done = Math.max(0, R.done - u.ids.length)
   toast('Put back in the inbox.')
-  if (state.view === 'review') loadReview()
+  await refreshTotals()
+  if (state.view === 'review') loadReview() // the transactions are uncategorized again; loadReview repaints the list in place
 }
 
 /* ---------- Merchants (#merchants): search, rename, merge ---------- */
@@ -1747,9 +1775,9 @@ async function doMerge() {
   M.mg.busy = true; M.mg.err = ''; paintMerge()
   try { await send('POST', '/merchants/merge', { target: t.key, sources }) } catch (e) { M.mg.busy = false; M.mg.err = e.message; paintMerge(); return }
   $('#mdlg').close()
-  M.sel.clear(); cache.clear(); state.perr = {}; R.loaded = false
+  M.sel.clear(); R.loaded = false // merged merchants regroup the Review inbox
   toast(`Merged ${sources.length} into “${t.display_name}”.`)
-  await loadMerchants()
+  await refreshTotals()
 }
 async function renameMerchant(key, name) {
   name = name.trim()
@@ -1942,8 +1970,8 @@ document.addEventListener('click', e => {
   else if (a === 'pickcancel') { state.editing = null; paintTx() }
   else if (a === 'unpair') {
     send('DELETE', '/transactions/' + encodeURIComponent(d.id) + '/transfer').then(() => {
-      state.editing = null; cache.clear(); state.perr = {}
-      state.txMsg = { t: 'Unpaired. These rows will stay separate.' }; fetchTx('keep')
+      state.editing = null; state.txMsg = { t: 'Unpaired. These rows will stay separate.' }
+      refreshTotals() // the pair now counts in cash flow, so every total moves
     }, e => { state.editing = null; state.txMsg = { t: `Could not unpair: ${e.message}`, err: true }; paintTx() })
   }
   else if (a === 'acct') openAccount(d.id)
@@ -1967,7 +1995,7 @@ document.addEventListener('click', e => {
   else if (a === 'sync') doSync()
   else if (a === 'rule1') { state.ruleDel = +d.id; render() }
   else if (a === 'ruleCancel') { state.ruleDel = null; render() }
-  else if (a === 'ruleOk') { state.ruleDel = null; send('DELETE', '/rules/' + d.id).then(() => { D.rules = null; cache.clear(); state.perr = {}; render() }, e => { state.rulesErr = e.message; render() }) }
+  else if (a === 'ruleOk') { state.ruleDel = null; send('DELETE', '/rules/' + d.id).then(() => { D.rules = null; refreshTotals() }, e => { state.rulesErr = e.message; render() }) } // deleting a rule re-categorizes transactions, so refresh the totals; render reloads the rule list
   else if (a === 'rulesretry') { state.rulesErr = ''; D.rules = null; render() }
   else if (a === 'planretry') { PL.err = ''; render() }
   else if (a === 'plansrc') { state.f = { ...blankF(), flow: 'in', q: d.v }; go('transactions') }
