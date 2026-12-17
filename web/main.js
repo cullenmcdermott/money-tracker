@@ -1386,7 +1386,7 @@ function sourcesHTML(P, accts) {
     ${left.length ? item('Left out', left.join('<br>')) : ''}
     ${unclear ? item('Stock sales we couldn’t place, left out', `${unclear}. None follows an RSU vest or ESPP purchase in the same account (in an account with both, within the week before). If they’re pay, raise Stock pay in Your numbers.`) : ''}
     ${yr && P.elapsed > 0 ? item(`${yr}: the rest of the year`, `Only the ${pct(1 - P.elapsed)} of ${yr} still ahead is projected; what’s past is already in your balances.`) : ''}
-    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock and the flat tax rates. Change any of them in Your numbers and Accounts.`)}
+    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock, the flat tax rates and, on taxable accounts whose brokerage sent no cost basis, the 80% of a withdrawal that’s gains. Change any of them in Your numbers and Accounts.`)}
   </details>`
 }
 // Included assets by age: the plan as a line and area, the data-only plan dashed, a poor market dotted,

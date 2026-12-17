@@ -254,6 +254,46 @@ func TestProjectByHand(t *testing.T) {
 	}
 }
 
+// A taxable account with synced holdings is taxed on the real gain share of a withdrawal: cost as the start of
+// the basis, the surplus added to it as it arrives, growth leaving it alone. An account with no cost data keeps
+// Monarch's 80%-gains assumption.
+func TestTaxableBasis(t *testing.T) {
+	// Born 1980, so 46 in 2026, working one more year, then retired through 48: $36,000 of spending a year
+	// ($30,000 of it plus $6,000 of health care until 65), $25,000 of pay. The brokerage sent cost for $2,000
+	// of its $10,000; $2,000 of it is a no-cost money market fund.
+	in := planCase(47, projAccount{ID: "tax", Bucket: "taxable", Balance: 10000000, Growth: 10})
+	in.EndAge, in.Income, in.Spending = 48, 250000, 300000
+	in.Costs = map[string]accountCosts{"tax": {Cost: 200000, NoCost: 200000}}
+	// Year one: the shortfall takes 7,058.82 at a 27.9%-of-balance gain share (basis 4,000 in 10,000), 1,968 tax.
+	// Year two: basis 12,258.82 − 4,235.29 × 12,258.82/10,258.82 = 7,201.82, gain share 7,201.82/10,258.82,
+	// of the 4,235.29 taken 2,972 gain, 67.59 tax; basis 3,227.11, account 6,837.65. Year three repeats the
+	// withdrawal at a 47.2% share, so its tax is lower still.
+	want := []planYear{
+		{Year: 2026, Age: 46, Income: 3000000, Spending: 3600000, Withdrawn: 705882, Taxes: 1968, Assets: 10258824},
+		{Year: 2027, Age: 47, Spending: 3600000, Withdrawn: 4235294, Taxes: 6759, Assets: 6837648},
+		{Year: 2028, Age: 48, Spending: 3600000, Withdrawn: 4235294, Taxes: 3859, Assets: 3074354},
+	}
+	years, _ := project(in)
+	if len(years) != len(want) {
+		t.Fatalf("years = %+v", years)
+	}
+	for i := range want {
+		if years[i] != want[i] {
+			t.Errorf("year %d = %+v\n         want %+v", i, years[i], want[i])
+		}
+	}
+	// Costs past their value (sales booked, cost basis not yet updated): the gain share is the whole withdrawal.
+	in.Costs = map[string]accountCosts{"tax": {Cost: 20000000}}
+	if y, _ := project(in); y[1].Taxes != int64(math.Round(0.15*4235294)) {
+		t.Errorf("cost past the balance: taxes %d", y[1].Taxes)
+	}
+	// No cost data at all: 80% of a taxable withdrawal is gains.
+	in.Costs = nil
+	if y, _ := project(in); y[1].Taxes != int64(math.Round(0.15*0.8*4235294)) {
+		t.Errorf("with no cost data: taxes %d", y[1].Taxes)
+	}
+}
+
 func TestProjectScenarios(t *testing.T) {
 	// Surplus goes to extra savings, growing at 2% before inflation.
 	in := planCase(65)
