@@ -1591,12 +1591,16 @@ toastEl.addEventListener('pointerenter', () => clearTimeout(toastTimer))
 toastEl.addEventListener('focusin', () => clearTimeout(toastTimer))
 
 /* ---------- Review inbox (#review): uncategorized spending grouped by merchant ---------- */
-const R = { loaded: false, busy: false, err: '', sugErr: false, groups: [], done: 0, seq: 0 }
+const R = { loaded: false, busy: false, err: '', sugErr: false, groups: [], done: 0, seq: 0, bulk: null }
 const rvConf = c => c >= 0.75 ? 'Likely' : 'Maybe'
 const rvAmt = c => (c > 0 ? '+' : '') + usd2(c)
 const rvGroup = id => R.groups.find(g => g.id === id)
+// Bulk-accept candidates: suggestions at 90% or higher the owner has not changed, minus Transfer (which would
+// take rows out of spending).
+const rvBulkEligible = () => R.groups.filter(g => g.sug && g.sug.confidence >= 0.9 && g.sug.category !== 'Transfer' && g.cat === g.sug.category)
 async function loadReview() {
   const seq = ++R.seq
+  R.bulk = null
   if (!R.loaded) { R.busy = true; R.err = ''; paintReview() }
   try {
     const rows = []
@@ -1644,7 +1648,22 @@ function paintReview() {
       <p class="rvlinks"><a class="btn ghost" href="#transactions">Open Transactions</a><a class="btn ghost" href="#merchants">Manage merchants</a></p></div></div>`
     return
   }
-  root.innerHTML = `${R.sugErr ? '<p class="notecap warn2">Suggestions are unavailable right now. Pick a category for each merchant.</p>' : ''}<ul class="glist" aria-label="Merchants to review">${R.groups.map(groupHTML).join('')}</ul>`
+  root.innerHTML = `${R.bulk?.open ? rvBulkPanel() : rvBulkBar()}${R.sugErr ? '<p class="notecap warn2">Suggestions are unavailable right now. Pick a category for each merchant.</p>' : ''}<ul class="glist" aria-label="Merchants to review">${R.groups.map(groupHTML).join('')}</ul>`
+}
+function rvBulkBar() {
+  const list = rvBulkEligible()
+  if (!list.length) return ''
+  const n = list.reduce((s, g) => s + g.rows.length, 0)
+  return `<p class="rvbulk"><button class="btn sm" data-act="rvbulkopen">Accept ${list.length} suggestion${list.length === 1 ? '' : 's'} at 90% or higher (${n} transaction${n === 1 ? '' : 's'})</button></p>`
+}
+function rvBulkPanel() {
+  const list = rvBulkEligible(), sel = R.bulk.sel
+  return `<section class="rvbulkpanel" aria-label="Bulk accept suggestions">
+    <p class="notecap">Suggestions at 90% or higher that you have not changed. Untick any merchant to skip it; nothing is applied until you press Accept. Each merchant's future transactions get the same category.</p>
+    <ul class="rvbulks">${list.map(g => `<li><label><input type="checkbox" data-rvbulksel="${g.id}" ${sel.has(g.id) ? 'checked' : ''}> <b>${esc(g.name)}</b> — ${esc(catName(g.sug.category))} <span class="muted">(${g.rows.length} transaction${g.rows.length === 1 ? '' : 's'})</span></label></li>`).join('')}</ul>
+    ${R.bulk.err ? `<p class="rowmsg" role="alert">${esc(R.bulk.err)}</p>` : ''}
+    <button class="btn" data-act="rvbulksend" ${sel.size && !R.bulk.busy ? '' : 'disabled'}>${R.bulk.busy ? 'Accepting…' : `Accept ${sel.size} suggestion${sel.size === 1 ? '' : 's'}`}</button>
+    <button class="btn ghost" data-act="rvbulkcancel" ${R.bulk.busy ? 'disabled' : ''}>Cancel</button></section>`
 }
 function rvOptions(g) {
   const names = [...new Set([...D.cats, g.sug?.category, g.cat].filter(Boolean))]
@@ -1710,6 +1729,32 @@ async function rvUndo(u) {
   toast('Put back in the inbox.')
   await refreshTotals()
   if (state.view === 'review') loadReview() // the transactions are uncategorized again; loadReview repaints the list in place
+}
+async function rvBulkSend() {
+  if (!R.bulk || R.bulk.busy) return
+  const list = rvBulkEligible().filter(g => R.bulk.sel.has(g.id))
+  if (!list.length) return
+  const pairs = list.map(g => ({ merchant: g.key, category: g.sug.category }))
+  R.bulk.busy = true; R.bulk.err = ''; paintReview()
+  let out
+  try { out = await send('POST', '/suggestions/accept-all', { pairs }) } catch (e) { R.bulk.busy = false; R.bulk.err = e.message; paintReview(); return }
+  const ids = new Set(list.map(g => g.id))
+  const txns = list.reduce((s, g) => s + g.rows.length, 0)
+  R.done += txns
+  R.groups = R.groups.filter(g => !ids.has(g.id))
+  R.bulk = null
+  paintReview()
+  const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''
+  T.rows = []
+  toast(`Accepted ${out.merchants} merchant${out.merchants === 1 ? '' : 's'}, ${out.applied} transaction${out.applied === 1 ? '' : 's'} at the suggested categories.`, { undo: () => rvBulkUndo(pairs, txns) })
+  await refreshTotals()
+}
+async function rvBulkUndo(pairs, txns) {
+  try { await send('POST', '/suggestions/accept-all/undo', { pairs }) } catch (e) { toast(`Could not undo: ${e.message}`, { err: true }); return }
+  R.done = Math.max(0, R.done - txns)
+  toast('Put back in the inbox.')
+  await refreshTotals()
+  if (state.view === 'review') loadReview()
 }
 
 /* ---------- Merchants (#merchants): search, rename, merge ---------- */
@@ -1799,6 +1844,9 @@ document.addEventListener('click', e => {
   if (a === 'toastundo') { const u = toastUndo; hideToast(); u?.() }
   else if (a === 'toastx') hideToast()
   else if (a === 'rvaccept') rvAccept(id)
+  else if (a === 'rvbulkopen') { R.bulk = { open: true, busy: false, err: '', sel: new Set(rvBulkEligible().map(g => g.id)) }; paintReview() }
+  else if (a === 'rvbulkcancel') { R.bulk = null; paintReview() }
+  else if (a === 'rvbulksend') rvBulkSend()
   else if (a === 'rvexp') { const g = rvGroup(id); g.open = !g.open; repaintGroup(g, '.gexp') }
   else if (a === 'rvnewcancel') { const g = rvGroup(id); g.newing = false; repaintGroup(g, '.fsel') }
   else if (a === 'rvretry') { R.err = ''; loadReview() }
@@ -1819,6 +1867,12 @@ document.addEventListener('change', e => {
     const g = rvGroup(+t.dataset.rvpick)
     if (t.value === '__new') { g.newing = true; repaintGroup(g, '.fsel') } else if (t.value) { g.cat = t.value; g.err = ''; repaintGroup(g, '.fsel') }
   } else if (t.dataset.rvrem !== undefined) rvGroup(+t.dataset.rvrem).remember = t.checked
+  else if (t.dataset.rvbulksel !== undefined) {
+    const id = +t.dataset.rvbulksel
+    t.checked ? R.bulk.sel.add(id) : R.bulk.sel.delete(id)
+    const b = $('[data-act="rvbulksend"]')
+    if (b) { b.disabled = !R.bulk.sel.size; b.textContent = `Accept ${R.bulk.sel.size} suggestion${R.bulk.sel.size === 1 ? '' : 's'}` }
+  }
   else if (t.dataset.mchk !== undefined) { t.checked ? M.sel.add(t.dataset.mchk) : M.sel.delete(t.dataset.mchk); t.closest('.mrow').classList.toggle('picked', t.checked); paintMSel() }
   else if (t.name === 'mtarget') { M.mg.target = t.value; paintMerge(); $('#mdlg input:checked')?.focus() }
 })

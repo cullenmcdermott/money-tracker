@@ -11,7 +11,8 @@ import (
 )
 
 // Suggestions are per merchant and never applied automatically: GET /api/suggestions lists them,
-// POST /api/suggestions/accept applies one.
+// POST /api/suggestions/accept applies one, POST /api/suggestions/accept-all a batch in one transaction
+// (POST /api/suggestions/accept-all/undo reverses a whole batch).
 //
 // Precedence with existing categories (manual > rule > remembered merchant category) is kept:
 //   - accept without remember writes user_category on the merchant's currently uncategorized cashflow rows
@@ -199,6 +200,36 @@ func (keywordSource) Suggest(_ context.Context, samples []MerchantSample, _ []Ca
 // merchantGroup selects every merchant_key that resolves to the target merchant bound to $1.
 const merchantGroup = `merchant_key IN (SELECT key FROM merchant_roots WHERE root=$1)`
 
+// merchantRoot resolves a merchant to its root after merges; sql.ErrNoRows when it is unknown.
+func merchantRoot(ctx context.Context, tx *sql.Tx, merchant string) (string, error) {
+	var root string
+	err := tx.QueryRowContext(ctx, `SELECT root FROM merchant_roots WHERE key=$1`, merchant).Scan(&root)
+	return root, err
+}
+
+// rememberCategory stores the category on the merchant, the "remember" side of an accept. bulk marks the
+// jev_suggestions row as accepted in a batch, which the accuracy table in GET /api/config leaves out: a
+// bulk-accepted answer says nothing about whether the source was right.
+func rememberCategory(ctx context.Context, tx *sql.Tx, root, category string, bulk bool) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE merchants SET category=$2 WHERE key=$1`, root, category); err != nil {
+		return err
+	}
+	if bulk {
+		_, err := tx.ExecContext(ctx, `UPDATE jev_suggestions SET bulk_accepted=true WHERE merchant_key=$1`, root)
+		return err
+	}
+	return nil
+}
+
+// acceptAllMax is the largest batch one accept-all call carries.
+const acceptAllMax = 5000
+
+// acceptPair is one {merchant, category} in an accept-all batch.
+type acceptPair struct {
+	Merchant string `json:"merchant"`
+	Category string `json:"category"`
+}
+
 // uncategorizedSamples returns one sample per target merchant that has uncategorized cashflow rows.
 func (a *app) uncategorizedSamples(ctx context.Context) ([]MerchantSample, error) {
 	rows, err := a.db.QueryContext(ctx, `SELECT mr.root, mr.display_name, COUNT(*), SUM(c.amount)
@@ -368,8 +399,8 @@ func (a *app) suggestionRoutes(mux *http.ServeMux) {
 			return
 		}
 		defer tx.Rollback()
-		var root string
-		if err := tx.QueryRowContext(r.Context(), `SELECT root FROM merchant_roots WHERE key=$1`, input.Merchant).Scan(&root); err == sql.ErrNoRows {
+		root, err := merchantRoot(r.Context(), tx, input.Merchant)
+		if err == sql.ErrNoRows {
 			jsonResponse(w, 404, map[string]string{"error": "merchant not found"})
 			return
 		} else if err != nil {
@@ -382,7 +413,7 @@ func (a *app) suggestionRoutes(mux *http.ServeMux) {
 			return
 		}
 		if input.Remember {
-			_, err = tx.ExecContext(r.Context(), `UPDATE merchants SET category=$2 WHERE key=$1`, root, category)
+			err = rememberCategory(r.Context(), tx, root, category, false)
 		} else {
 			_, err = tx.ExecContext(r.Context(), `UPDATE transactions SET user_category=$2 WHERE id IN
 				(SELECT id FROM cashflow WHERE effective_category='' AND `+merchantGroup+`)`, root, category)
@@ -398,5 +429,116 @@ func (a *app) suggestionRoutes(mux *http.ServeMux) {
 			return
 		}
 		jsonResponse(w, 200, map[string]any{"merchant": root, "category": category, "remember": input.Remember, "applied": applied})
+	})
+	// decodePairs reads the {pairs: [{merchant, category}, ...]} body shared by accept-all and its undo.
+	decodePairs := func(w http.ResponseWriter, r *http.Request) ([]acceptPair, bool) {
+		var input struct {
+			Pairs []acceptPair `json:"pairs"`
+		}
+		if !decode(w, r, &input) {
+			return nil, false
+		}
+		if len(input.Pairs) == 0 || len(input.Pairs) > acceptAllMax {
+			jsonResponse(w, 400, map[string]string{"error": "pairs must be 1-5000"})
+			return nil, false
+		}
+		for _, p := range input.Pairs {
+			if _, ok := cleanField(w, "category", p.Category); !ok {
+				return nil, false
+			}
+		}
+		return input.Pairs, true
+	}
+	// accept-all applies a batch of accepts (each the "remember" side of POST /api/suggestions/accept) in one
+	// transaction, with one applyRules at the end. An unknown merchant fails the whole call: nothing changes.
+	mux.HandleFunc("POST /api/suggestions/accept-all", func(w http.ResponseWriter, r *http.Request) {
+		pairs, ok := decodePairs(w, r)
+		if !ok {
+			return
+		}
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		defer tx.Rollback()
+		applied := 0
+		for _, p := range pairs {
+			root, err := merchantRoot(r.Context(), tx, p.Merchant)
+			if err == sql.ErrNoRows {
+				jsonResponse(w, 404, map[string]string{"error": "merchant not found: " + p.Merchant})
+				return
+			} else if err != nil {
+				apiError(w, err)
+				return
+			}
+			var n int
+			if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM cashflow WHERE effective_category='' AND `+merchantGroup, root).Scan(&n); err != nil {
+				apiError(w, err)
+				return
+			}
+			if err := rememberCategory(r.Context(), tx, root, p.Category, true); err != nil {
+				apiError(w, err)
+				return
+			}
+			applied += n
+		}
+		if err := applyRules(r.Context(), tx); err != nil {
+			apiError(w, err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			apiError(w, err)
+			return
+		}
+		jsonResponse(w, 200, map[string]any{"merchants": len(pairs), "applied": applied})
+	})
+	// undo clears the remembered categories accept-all set (and their bulk flag) in one call and transaction.
+	mux.HandleFunc("POST /api/suggestions/accept-all/undo", func(w http.ResponseWriter, r *http.Request) {
+		pairs, ok := decodePairs(w, r)
+		if !ok {
+			return
+		}
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		defer tx.Rollback()
+		applied := 0
+		for _, p := range pairs {
+			root, err := merchantRoot(r.Context(), tx, p.Merchant)
+			if err == sql.ErrNoRows {
+				jsonResponse(w, 404, map[string]string{"error": "merchant not found: " + p.Merchant})
+				return
+			} else if err != nil {
+				apiError(w, err)
+				return
+			}
+			// Transactions going back to the inbox: rows without a manual category the merchant's category set.
+			var n int
+			if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM cashflow WHERE user_category='' AND rule_category=$2 AND `+merchantGroup, root, p.Category).Scan(&n); err != nil {
+				apiError(w, err)
+				return
+			}
+			if _, err := tx.ExecContext(r.Context(), `UPDATE merchants SET category='' WHERE key=$1`, root); err != nil {
+				apiError(w, err)
+				return
+			}
+			if _, err := tx.ExecContext(r.Context(), `UPDATE jev_suggestions SET bulk_accepted=false WHERE merchant_key=$1`, root); err != nil {
+				apiError(w, err)
+				return
+			}
+			applied += n
+		}
+		if err := applyRules(r.Context(), tx); err != nil {
+			apiError(w, err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			apiError(w, err)
+			return
+		}
+		jsonResponse(w, 200, map[string]any{"merchants": len(pairs), "applied": applied})
 	})
 }

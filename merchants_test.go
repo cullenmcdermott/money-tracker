@@ -336,3 +336,75 @@ func TestAcceptRememberEmptyClears(t *testing.T) {
 		t.Fatalf("after clearing = %q, want uncategorized", got)
 	}
 }
+
+func TestAcceptAllSuggestions(t *testing.T) {
+	a := categoryApp(t)
+	a.addTx(t, "1", "KING SOOPERS #1", -1000)
+	a.addTx(t, "2", "KING SOOPERS #2", -2000)
+	a.addTx(t, "3", "SAFEWAY #1", -500)
+	a.addTx(t, "4", "DELTA DEPOT", -900) // the failed batch below must not touch it
+	a.db.Exec(`INSERT INTO jev_suggestions(merchant_key,category,confidence) VALUES('king soopers','Groceries',0.95),('safeway','Groceries',0.92)`)
+	var out map[string]any
+	a.call(t, "POST", "/api/suggestions/accept-all", map[string]any{"pairs": []map[string]string{
+		{"merchant": "king soopers", "category": "Groceries"},
+		{"merchant": "safeway", "category": "Groceries"}}}, 200, &out)
+	if out["merchants"] != float64(2) || out["applied"] != float64(3) {
+		t.Fatalf("accept-all = %v, want 2 merchants and 3 transactions", out)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if a.effective(t, id) != "Groceries" {
+			t.Fatalf("tx %s = %q after accept-all, want Groceries", id, a.effective(t, id))
+		}
+	}
+	// Every bulk-accepted merchant is flagged, and the accuracy table leaves flagged rows out even though the
+	// remembered Groceries matches Jev's answer; only the one accepted single (unflagged) counts.
+	var flagged int
+	a.db.QueryRow(`SELECT COUNT(*) FROM jev_suggestions WHERE bulk_accepted`).Scan(&flagged)
+	if flagged != 2 {
+		t.Fatalf("flagged = %d, want 2", flagged)
+	}
+	a.addTx(t, "5", "GAMMA GARAGE", -300)
+	a.call(t, "POST", "/api/suggestions/accept", map[string]any{"merchant": "gamma garage", "category": "Dining"}, 200, nil)
+	a.db.Exec(`INSERT INTO jev_suggestions(merchant_key,category,confidence) VALUES('gamma garage','Dining',0.95)`)
+	var cfg struct {
+		JevAccuracy map[string]struct {
+			Merchants int64 `json:"merchants"`
+		} `json:"jev_accuracy"`
+	}
+	a.call(t, "GET", "/api/config", nil, 200, &cfg)
+	if got := cfg.JevAccuracy["90_up"].Merchants; got != 1 {
+		t.Errorf("90_up merchants = %d, want only the unflagged gamma garage", got)
+	}
+	// One unknown merchant fails the whole call: nothing changes.
+	a.call(t, "POST", "/api/suggestions/accept-all", map[string]any{"pairs": []map[string]string{
+		{"merchant": "delta depot", "category": "Shopping"},
+		{"merchant": "no such place", "category": "Groceries"}}}, 404, nil)
+	if a.effective(t, "4") != "" {
+		t.Fatal("the failed batch categorized a transaction")
+	}
+	var delta string
+	a.db.QueryRow(`SELECT category FROM merchants WHERE key='delta depot'`).Scan(&delta)
+	if delta != "" {
+		t.Fatalf("the failed batch remembered %q for delta depot", delta)
+	}
+	// Undo clears the batch in one call: the rows go back to the inbox and the flags go away.
+	a.call(t, "POST", "/api/suggestions/accept-all/undo", map[string]any{"pairs": []map[string]string{
+		{"merchant": "king soopers", "category": "Groceries"},
+		{"merchant": "safeway", "category": "Groceries"}}}, 200, &out)
+	if out["merchants"] != float64(2) || out["applied"] != float64(3) {
+		t.Fatalf("undo = %v, want 2 merchants and 3 transactions", out)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if got := a.effective(t, id); got != "" {
+			t.Fatalf("tx %s = %q after undo, want uncategorized", id, got)
+		}
+	}
+	a.db.QueryRow(`SELECT COUNT(*) FROM jev_suggestions WHERE bulk_accepted`).Scan(&flagged)
+	if flagged != 0 {
+		t.Fatalf("flagged after undo = %d, want 0", flagged)
+	}
+	// The merchant accepted one at a time is untouched.
+	if a.effective(t, "5") != "Dining" {
+		t.Fatal("undo touched a merchant outside the batch")
+	}
+}
