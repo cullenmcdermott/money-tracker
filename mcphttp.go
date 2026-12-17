@@ -9,13 +9,13 @@ package main
 // (mcpPaths) and applies the same size cap (mcpMaxResult). The main port never serves /mcp.
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"time"
@@ -37,7 +37,7 @@ func mcpHTTPServer(a *app) (*http.Server, error) {
 	}
 	return &http.Server{
 		Addr:              addr,
-		Handler:           mcpHTTPHandler(a.routes(), token, csvSet(os.Getenv("MCP_ORIGIN"), false)),
+		Handler:           mcpHTTPHandler(logRequests(a.routes()), token, csvSet(os.Getenv("MCP_ORIGIN"), false)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -83,47 +83,15 @@ func mcpHTTPHandler(routes http.Handler, token string, origins map[string]bool) 
 }
 
 // inProcessFetch answers the requests get() builds without the network: it runs them against the app's routes
-// handler and wraps the result as an HTTP response, so the response headers (X-Total-Count) come through.
+// handler and returns the recorded response, so the response headers (X-Total-Count) come through.
 // Only the GETs get() sends ever arrive; anything else is refused.
 func inProcessFetch(routes http.Handler) func(*http.Request) (*http.Response, error) {
 	return func(req *http.Request) (*http.Response, error) {
 		if req.Method != http.MethodGet {
 			return nil, fmt.Errorf("the app only receives GET requests from the MCP transport")
 		}
-		rec := &memResponse{}
+		rec := httptest.NewRecorder()
 		routes.ServeHTTP(rec, req)
-		return &http.Response{
-			StatusCode: rec.status, Status: fmt.Sprintf("%d %s", rec.status, http.StatusText(rec.status)),
-			Header: rec.header, ContentLength: int64(len(rec.body)),
-			Body: io.NopCloser(bytes.NewReader(rec.body)),
-		}, nil
-	}
-}
-
-// memResponse collects a handler's output instead of writing it to a socket, as an *http.Response.
-type memResponse struct {
-	header http.Header
-	body   []byte
-	status int
-}
-
-func (w *memResponse) Header() http.Header {
-	if w.header == nil {
-		w.header = http.Header{}
-	}
-	return w.header
-}
-
-func (w *memResponse) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	w.body = append(w.body, b...)
-	return len(b), nil
-}
-
-func (w *memResponse) WriteHeader(status int) {
-	if w.status == 0 {
-		w.status = status
+		return rec.Result(), nil
 	}
 }

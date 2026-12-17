@@ -176,7 +176,7 @@ func (m *mcpClient) get(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if resp.StatusCode == http.StatusUnauthorized && !retried {
+		if resp.StatusCode == http.StatusUnauthorized && !retried && m.fetch == nil { // the HTTP listener has no browser to sign in with
 			if err := m.login(); err != nil {
 				return "", err
 			}
