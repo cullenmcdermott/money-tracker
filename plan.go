@@ -452,16 +452,7 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		GROUP BY t.account_id ORDER BY SUM(t.amount) DESC,t.account_id LIMIT 1`, from, to).Scan(&b.SurplusAccount); err != nil && err != sql.ErrNoRows {
 		return b, err
 	}
-	return b, nil
-}
-
-// planProjectionBaseline is planBaseline plus the holdings the market swing needs. Only the plan routes read
-// holdings, so routes that just need the spending or the balances don't pay for the query.
-func (a *app) planProjectionBaseline(ctx context.Context, today time.Time) (planBaseline, error) {
-	b, err := a.planBaseline(ctx, today)
-	if err != nil {
-		return b, err
-	}
+	// Every caller gets the holdings: the plan routes for the market swing, snapshotPlan for the unvested stock.
 	b.allocs, b.Unvested, err = a.planHoldings(ctx)
 	return b, err
 }
@@ -1041,7 +1032,7 @@ func (a *app) savedPlan(ctx context.Context) (planDoc, bool, error) {
 func (a *app) planRoutes(mux *http.ServeMux) {
 	view := func(w http.ResponseWriter, r *http.Request) {
 		today := a.clock()
-		b, err := a.planProjectionBaseline(r.Context(), today)
+		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
 			return
@@ -1086,7 +1077,7 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 			return
 		}
 		today := a.clock()
-		b, err := a.planProjectionBaseline(r.Context(), today)
+		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
 			return

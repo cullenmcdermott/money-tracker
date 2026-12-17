@@ -66,7 +66,7 @@ func TestPlanBaseline(t *testing.T) {
 			('int','sav','2026-05-31',15000,'INTEREST PAYMENT')`); err != nil {
 		t.Fatal(err)
 	}
-	b, err := a.planProjectionBaseline(context.Background(), today)
+	b, err := a.planBaseline(context.Background(), today)
 	if err != nil {
 		t.Fatal(err)
 	}
