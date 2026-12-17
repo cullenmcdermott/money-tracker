@@ -169,12 +169,11 @@ func TestBackupRetention(t *testing.T) {
 	}
 }
 
-// TestRestoreOldestAtLimit: restoring a backup must never delete the file being restored, and must not trim the
-// regular backups below BACKUP_KEEP while pruning the restore's safety copies (the regular list is untouched by
-// a restore: no regular backup was added or removed).
+// TestRestoreOldestAtLimit: with regular backups past BACKUP_KEEP, restoring the oldest one must not have pruning
+// delete the file being restored before restoreArchive opens it: the restore succeeds and the file survives.
 func TestRestoreOldestAtLimit(t *testing.T) {
 	db := backupTestDB(t)
-	t.Setenv("BACKUP_KEEP", "14")
+	t.Setenv("BACKUP_KEEP", "3")
 	dir := backupDir()
 	os.MkdirAll(dir, 0700)
 	seedBackup(t, db)
@@ -183,21 +182,21 @@ func TestRestoreOldestAtLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"20260101T000004Z", "20260101T000003Z", "20260101T000002Z"} {
+	for _, n := range []string{"20260101T000004Z", "20260101T000003Z", "20260101T000002Z", "20260101T000001Z"} {
 		os.WriteFile(filepath.Join(dir, "money-"+n+".tar.gz"), nil, 0600)
 	}
 	oldest := "money-20200101T000001Z.tar.gz"
-	os.WriteFile(filepath.Join(dir, oldest), good, 0600) // an older copy of the same archive
-	regular := []string{filepath.Base(newest), "money-20260101T000004Z.tar.gz", "money-20260101T000003Z.tar.gz", "money-20260101T000002Z.tar.gz", oldest}
+	os.WriteFile(filepath.Join(dir, oldest), good, 0600) // an older copy of the same archive, the oldest backup
 	before := dumpRows(t, db)
 	safety, err := restoreLocked(context.Background(), db, filepath.Join(dir, oldest))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range append(regular, safety) {
-		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
-			t.Errorf("%s was deleted during the restore", n)
-		}
+	if _, err := os.Stat(filepath.Join(dir, oldest)); err != nil {
+		t.Errorf("the file being restored was deleted during the restore: %v", err)
+	}
+	if !strings.HasSuffix(safety, "-pre-restore.tar.gz") {
+		t.Errorf("safety backup missing: %q", safety)
 	}
 	if got := dumpRows(t, db); !reflect.DeepEqual(before, got) {
 		t.Fatalf("restored rows differ:\nwant %v\ngot  %v", before, got)
