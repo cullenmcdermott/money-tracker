@@ -511,16 +511,15 @@ func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, e
 }
 
 // marketSwing is the yearly swing of the plan's market paths: stock (US and international) at 18%, bonds at
-// 6% and cash at 0, weighted by value; unclassified holdings count as stock, and "other" counts at 0 in the
-// denominator, like cash. Weighting the classes in proportion to value assumes stock and bonds move together,
-// which makes a mixed portfolio's swing come out higher than it really is — the cautious direction.
-// An all-cash plan has no swing.
+// 6% and cash at 0, weighted by value; unclassified and "other" holdings count as stock. Weighting the classes
+// in proportion to value assumes stock and bonds move together, which makes a mixed portfolio's swing come out
+// higher than it really is — the cautious direction. An all-cash plan has no swing.
 func marketSwing(al allocation) float64 {
 	total := float64(al.USStock + al.IntlStock + al.Bonds + al.Cash + al.Other + al.Unclassified)
 	if total == 0 {
 		return 0
 	}
-	return (0.18*float64(al.USStock+al.IntlStock+al.Unclassified) + 0.06*float64(al.Bonds)) / total
+	return (0.18*float64(al.USStock+al.IntlStock+al.Other+al.Unclassified) + 0.06*float64(al.Bonds)) / total
 }
 
 // planEvent is a life event. One-time: expense or income in Year. Yearly changes: spending or earning, by
@@ -884,18 +883,20 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 		bucket, g := or(o.Bucket, ac.Bucket), ac.Growth
 		if ac.Type == "investment" {
 			g = growth
+			// Only investment accounts swing: cash accounts (a bank savings is a depository, in by default)
+			// have no holdings and stay out of the market paths, so they don't weigh in.
+			h := b.allocs[ac.ID]
+			loc.USStock += h.USStock
+			loc.IntlStock += h.IntlStock
+			loc.Bonds += h.Bonds
+			loc.Cash += h.Cash
+			loc.Other += h.Other
+			// The part of the balance the holdings don't cover — a brokerage that sends no holdings — counts as
+			// stock, like unclassified holdings.
+			loc.Unclassified += h.Unclassified + max(max(ac.Balance, 0)-(h.USStock+h.IntlStock+h.Bonds+h.Cash+h.Other+h.Unclassified), 0)
 		}
 		in.Accounts = append(in.Accounts, projAccount{ID: ac.ID, Bucket: bucket, Balance: max(ac.Balance, 0), Growth: or(o.Growth, g),
 			Contribution: or(o.Contribution, ac.Contribution), PenaltyFreeAge: ac.PenaltyFreeAge})
-		h := b.allocs[ac.ID]
-		loc.USStock += h.USStock
-		loc.IntlStock += h.IntlStock
-		loc.Bonds += h.Bonds
-		loc.Cash += h.Cash
-		loc.Other += h.Other
-		// The part of the balance the holdings don't cover — a brokerage that sends no holdings — counts as
-		// stock, like unclassified holdings.
-		loc.Unclassified += h.Unclassified + max(in.Accounts[len(in.Accounts)-1].Balance-(h.USStock+h.IntlStock+h.Bonds+h.Cash+h.Other+h.Unclassified), 0)
 	}
 	in.Swing = marketSwing(loc)
 	pct := planDefault.StockAfterTax

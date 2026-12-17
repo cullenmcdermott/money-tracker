@@ -404,6 +404,7 @@ func TestResolvePlan(t *testing.T) {
 		{ID: "card", Include: false, Bucket: "cash", Balance: -300},
 	}, IncomeSources: []planSource{{Name: "PAYROLL", Amount: 4800000}, {Name: "OLD JOB", Amount: 1200000, Stopped: true}}}
 	growth, off := 5.0, false
+	on := true
 	spend := int64(250000)
 	doc := planDoc{BirthYear: 1985, Spending: &spend, Accounts: map[string]planAccountDoc{"k": {Growth: &growth}, "chk": {Include: &off}, "gone": {Include: &off}}}
 	jan1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -472,6 +473,12 @@ func TestResolvePlan(t *testing.T) {
 	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.18) > 1e-9 {
 		t.Errorf("swing with no holdings = %v, want 0.18", got)
 	}
+	// Cash accounts don't swing: with only the bank savings chk included, the all-cash plan has no swing.
+	k, ira := planAccountDoc{Include: &leftOut}, planAccountDoc{Include: &leftOut}
+	doc.Accounts["k"], doc.Accounts["ira"], doc.Accounts["chk"] = k, ira, planAccountDoc{Include: &on}
+	if got := resolvePlan(doc, base, jan1).Swing; got != 0 {
+		t.Errorf("all-cash swing = %v, want 0", got)
+	}
 }
 
 func TestSSFactor(t *testing.T) {
@@ -509,7 +516,7 @@ func TestMarketRuns(t *testing.T) {
 }
 
 // The plan's market swing comes from the allocation: stock (US and international) at 18%, bonds at 6% and cash
-// at 0, weighted by value; unclassified holdings count as stock, and an all-cash plan has no swing.
+// at 0, weighted by value; unclassified and "other" holdings count as stock, and an all-cash plan has no swing.
 func TestMarketSwing(t *testing.T) {
 	for al, want := range map[allocation]float64{
 		{}:                                   0,    // no holdings at all
@@ -517,6 +524,7 @@ func TestMarketSwing(t *testing.T) {
 		{USStock: 500000, IntlStock: 500000}: 0.18, // all stock
 		{Bonds: 1000000}:                     0.06, // all bonds
 		{Unclassified: 1000000}:              0.18, // unclassified counts as stock
+		{Other: 1000000}:                     0.18, // other counts as stock
 		{USStock: 250000, IntlStock: 250000, Bonds: 500000}: 0.12, // half stock, half bonds
 	} {
 		if got := marketSwing(al); math.Abs(got-want) > 1e-9 {
