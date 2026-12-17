@@ -349,8 +349,10 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 		if err != nil {
 			return "", fmt.Errorf("invalid last sync time: %w", err)
 		}
+		reRead := false
 		if since := last.Add(-44 * 24 * time.Hour); since.After(start) {
 			start = since
+			reRead = true
 		}
 		// A row still pending from before that is read again until it posts (brokerage sales can stay pending
 		// for weeks); a pending row older than the floor stays as it is.
@@ -363,10 +365,12 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			if d.Before(floor) {
 				start = floor
 			}
+			reRead = false
 		}
-		// 44 days back plus the day added at the end is one 45-day request; pull the end in to that unless
-		// it would drop anything from before now.
-		if limit := start.Add(45 * 24 * time.Hour); end.After(limit) && !limit.Before(now) {
+		// 44 days back plus the day added at the end is one 45-day request, so a plain re-read ends a day
+		// after the last sync even when the sync ran late; anything after the limit is read again by the
+		// next sync. A wider window (an old pending row, or the floor) is asked for up to now instead.
+		if limit := start.Add(45 * 24 * time.Hour); reRead && end.After(limit) {
 			end = limit
 		}
 	}

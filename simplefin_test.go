@@ -254,33 +254,39 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 }
 
 // A normal daily sync is still one accounts request: 44 days back to the last sync plus the day added at
-// the end is a single 45-day window, so the request budget does not change.
+// the end is a single 45-day window, so the request budget does not change. A sync that runs more than a
+// day late still makes one request too; the next sync reads the short gap after its window.
 func TestDailySyncMakesOneRequest(t *testing.T) {
-	now := time.Now().UTC()
-	var windows [][2]int64
-	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
-		start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
-		end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
-		windows = append(windows, [2]int64{start, end})
-		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
-	})
-	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE items SET last_synced_at=$1 WHERE id=$2`, now.Add(-2*time.Hour).Format(time.RFC3339), simplefinItemID); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.syncSimplefin(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(windows) != 1 {
-		t.Fatalf("daily sync made %d accounts requests: %v", len(windows), windows)
-	}
-	if span := windows[0][1] - windows[0][0]; span != 45*24*60*60 {
-		t.Errorf("daily sync window spans %d seconds; want one 45-day request", span)
-	}
-	if want := now.Add(-2 * time.Hour).Truncate(time.Second).Add(-44 * 24 * time.Hour).Unix(); windows[0][0] != want {
-		t.Errorf("daily sync starts at %d; want 44 days before the last sync, %d", windows[0][0], want)
+	for _, lag := range []time.Duration{2 * time.Hour, 23 * time.Hour, 30 * time.Hour} {
+		t.Run(lag.String(), func(t *testing.T) {
+			now := time.Now().UTC()
+			var windows [][2]int64
+			a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+				start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
+				end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
+				windows = append(windows, [2]int64{start, end})
+				fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
+			})
+			if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+				t.Fatal(err)
+			}
+			last := now.Add(-lag).Truncate(time.Second)
+			if _, err := db.Exec(`UPDATE items SET last_synced_at=$1 WHERE id=$2`, last.Format(time.RFC3339), simplefinItemID); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.syncSimplefin(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(windows) != 1 {
+				t.Fatalf("sync %v behind made %d accounts requests: %v", lag, len(windows), windows)
+			}
+			if span := windows[0][1] - windows[0][0]; span != 45*24*60*60 {
+				t.Errorf("sync %v behind: window spans %d seconds; want one 45-day request", lag, span)
+			}
+			if want := last.Add(-44 * 24 * time.Hour).Unix(); windows[0][0] != want {
+				t.Errorf("sync %v behind starts at %d; want 44 days before the last sync, %d", lag, windows[0][0], want)
+			}
+		})
 	}
 }
 
