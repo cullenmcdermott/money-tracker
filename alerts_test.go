@@ -434,6 +434,46 @@ func TestJevTriage(t *testing.T) {
 	}
 }
 
+// One charge can raise several alerts (new merchant and card testing); they merge into one entry holding every
+// reason and the most serious Jev verdict, and marking it fine dismisses them all.
+func TestAlertsMergedPerCharge(t *testing.T) {
+	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
+	a.jev = nil
+	a.addCharge(t, "card tester", "2026-09-13", "ZZ TEST", 300)
+	a.addCharge(t, "sofa", "2026-09-15", "FURNITURE CO", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	var stored int
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE transaction_id='sofa'`).Scan(&stored); err != nil || stored != 2 {
+		t.Fatalf("stored alerts for the charge = %d %v", stored, err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='unusual',jev_confidence=0.25 WHERE kind='new_merchant'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='suspicious',jev_confidence=0.5 WHERE kind='card_testing'`); err != nil {
+		t.Fatal(err)
+	}
+	all, err := a.openAlerts(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Tx == nil || all[0].Tx.ID != "sofa" {
+		t.Fatalf("merged alerts = %+v", all)
+	}
+	v := all[0]
+	if len(v.Reasons) != 2 || v.Jev != "suspicious" || v.JevConfidence != 0.5 || v.Related == nil || v.Related.ID != "card tester" {
+		t.Errorf("merged entry = %+v", v)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), map[string]any{}, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 0 {
+		t.Errorf("alerts still open after dismissing = %d %v", stored, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 0 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+}
+
 func TestAlertsAPI(t *testing.T) {
 	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
 	a.jev = nil

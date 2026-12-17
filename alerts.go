@@ -469,8 +469,8 @@ type alertView struct {
 }
 
 // openAlerts lists every alert not yet marked fine: newest first, with alerts Jev called normal after the rest.
-// Pace alerts are re-checked against the recomputed figures and left out once they no longer apply; the stored
-// rows stay, so a dismissal keeps its place.
+// One charge that raised several alerts is one entry holding all their reasons. Pace alerts are re-checked against
+// the recomputed figures and left out once they no longer apply; the stored rows stay, so a dismissal keeps its place.
 func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, error) {
 	txCols := func(t, acc string) string {
 		return t + `.id,` + t + `.date,COALESCE(mr_` + t + `.display_name,NULLIF(` + t + `.merchant,''),` + t + `.name),` + t + `.name,-` + t + `.amount,` + acc + `.name`
@@ -511,6 +511,7 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 		return nil, err
 	}
 	rows.Close()
+	out = mergeAlerts(out)
 	// A pace alert speaks only for the month it was raised in, and only while the recomputed figures still meet
 	// the rule, worded from those figures.
 	var txs []alertTx
@@ -539,6 +540,46 @@ func (a *app) openAlerts(ctx context.Context, today time.Time) ([]alertView, err
 	return open, nil
 }
 
+// mergeAlerts folds the alerts of one charge (a new merchant and a card test on it, for example) into the first
+// entry, with every reason and, when the answers differ, the most serious Jev verdict for the charge.
+func mergeAlerts(in []alertView) []alertView {
+	out, at := in[:0], map[string]int{}
+	for _, v := range in {
+		if v.Tx == nil {
+			out = append(out, v)
+			continue
+		}
+		if i, ok := at[v.Tx.ID]; ok {
+			m := &out[i]
+			m.Reasons = append(m.Reasons, v.Reasons...)
+			if m.Related == nil {
+				m.Related = v.Related
+			}
+			if jevSeverity(v.Jev) > jevSeverity(m.Jev) {
+				m.Jev, m.JevConfidence = v.Jev, v.JevConfidence
+			}
+			continue
+		}
+		at[v.Tx.ID] = len(out)
+		out = append(out, v)
+	}
+	return out
+}
+
+// jevSeverity ranks Jev verdicts by how seriously they flag a charge; untriaged (the empty choice) and unanswered
+// (none) rank 0.
+func jevSeverity(choice string) int {
+	switch choice {
+	case "suspicious":
+		return 3
+	case "unusual":
+		return 2
+	case "normal":
+		return 1
+	}
+	return 0
+}
+
 func txView(c [6]sql.NullString) *alertTxView {
 	if !c[0].Valid {
 		return nil
@@ -557,29 +598,40 @@ func (a *app) alertRoutes(mux *http.ServeMux) {
 		}
 		jsonResponse(w, 200, v)
 	})
-	// Marking an away-from-home alert fine also records that the merchant's described place is not where the owner was.
+	// Marking an alert fine dismisses every alert on its charge, and marking an away-from-home one fine also
+	// records that the merchant's described place is not where the owner was.
 	mux.HandleFunc("POST /api/alerts/{id}/dismiss", func(w http.ResponseWriter, r *http.Request) {
-		var kind, merchant string
-		err := a.db.QueryRowContext(r.Context(), `UPDATE alerts SET dismissed_at=COALESCE(dismissed_at,now()) WHERE id::text=$1
-			RETURNING kind,COALESCE((SELECT COALESCE(mr.root,t.merchant_key) FROM transactions t LEFT JOIN merchant_roots mr ON mr.key=t.merchant_key WHERE t.id=transaction_id),'')`,
-			r.PathValue("id")).Scan(&kind, &merchant)
-		if err == sql.ErrNoRows {
-			jsonResponse(w, 404, map[string]string{"error": "alert not found"})
-			return
-		}
-		if err == nil && kind == "away" && merchant != "" {
-			_, err = a.db.ExecContext(r.Context(), `INSERT INTO merchant_locations(merchant_key,base,source) VALUES($1,true,'owner')
-				ON CONFLICT(merchant_key) DO UPDATE SET base=true,source='owner'`, merchant)
-		}
+		id := r.PathValue("id")
+		same := `id::text=$1 OR transaction_id=(SELECT transaction_id FROM alerts WHERE id::text=$1 AND transaction_id IS NOT NULL)`
+		res, err := a.db.ExecContext(r.Context(), `UPDATE alerts SET dismissed_at=COALESCE(dismissed_at,now()) WHERE `+same, id)
 		if err != nil {
 			apiError(w, err)
 			return
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			jsonResponse(w, 404, map[string]string{"error": "alert not found"})
+			return
+		}
+		var kind, merchant string
+		if err = a.db.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT 'away' FROM alerts WHERE `+same+` AND kind='away' LIMIT 1),''),
+			COALESCE((SELECT COALESCE(mr.root,t.merchant_key) FROM transactions t LEFT JOIN merchant_roots mr ON mr.key=t.merchant_key WHERE t.id=(SELECT transaction_id FROM alerts WHERE id::text=$1) LIMIT 1),'')`, id).Scan(&kind, &merchant); err != nil {
+			apiError(w, err)
+			return
+		}
+		if kind == "away" && merchant != "" {
+			_, err = a.db.ExecContext(r.Context(), `INSERT INTO merchant_locations(merchant_key,base,source) VALUES($1,true,'owner')
+				ON CONFLICT(merchant_key) DO UPDATE SET base=true,source='owner'`, merchant)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+		}
 		jsonResponse(w, 200, map[string]bool{"dismissed": true})
 	})
-	// Undo: reopen the alert and drop a base the owner set (Jev is asked again on the next sync).
+	// Undo: reopen the alert and its charge's other alerts, and drop a base the owner set (Jev is asked again on the next sync).
 	mux.HandleFunc("DELETE /api/alerts/{id}/dismiss", func(w http.ResponseWriter, r *http.Request) {
-		_, err := a.db.ExecContext(r.Context(), `WITH al AS (UPDATE alerts SET dismissed_at=NULL WHERE id::text=$1 RETURNING kind,transaction_id)
+		_, err := a.db.ExecContext(r.Context(), `WITH al AS (UPDATE alerts SET dismissed_at=NULL WHERE `+
+			`id::text=$1 OR transaction_id=(SELECT transaction_id FROM alerts WHERE id::text=$1 AND transaction_id IS NOT NULL) RETURNING kind,transaction_id)
 			DELETE FROM merchant_locations ml USING al,transactions t LEFT JOIN merchant_roots mr ON mr.key=t.merchant_key
 			WHERE al.kind='away' AND t.id=al.transaction_id AND ml.merchant_key=COALESCE(mr.root,t.merchant_key) AND ml.source='owner'`, r.PathValue("id"))
 		if err != nil {
