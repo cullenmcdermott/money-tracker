@@ -39,6 +39,36 @@ type charge struct {
 	amount int64 // positive cents spent
 }
 
+// twiceAMonth returns the two days of the month a series charges on, if every charge falls on one of them,
+// give or take three days for weekends and posting. A true every-2-weeks schedule drifts across the days
+// of the month and fails here.
+func twiceAMonth(cs []charge) (int, int, bool) {
+	near := func(x time.Time, anchor int) bool {
+		dd := x.Day() - anchor
+		if days := time.Date(x.Year(), x.Month()+1, 0, 0, 0, 0, 0, x.Location()).Day(); dd > 15 {
+			dd -= days // day 30 against an anchor of 1 is next month's start, not 29 days late
+		} else if dd < -15 {
+			dd += days
+		}
+		return dd >= -3 && dd <= 3
+	}
+	a, b := cs[0].date.Day(), cs[1].date.Day()
+	for _, x := range cs[2:] {
+		if !near(x.date, a) && !near(x.date, b) {
+			return 0, 0, false
+		}
+	}
+	return a, b, true
+}
+
+// nextOn is the next date falling on day-of-month k after d, rolling into next month once k has passed.
+func nextOn(k int, d time.Time) time.Time {
+	if n := d.AddDate(0, 0, k-d.Day()); n.After(d) {
+		return n
+	}
+	return d.AddDate(0, 1, k-d.Day())
+}
+
 type recurring struct {
 	Key      string `json:"key"`
 	Name     string `json:"name"`
@@ -135,6 +165,18 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 	}
 	period := (c.lo + c.hi) / 2
 	next := last.date.AddDate(0, 0, period)
+	// Bills on two fixed days of the month (the 1st and the 15th) also land in the two-week band, with
+	// gaps straddling it. What tells them apart is the days: a true two-week schedule drifts across the
+	// month, a semi-monthly one always comes back to the same two.
+	if kind != "income" && c.name == "every 2 weeks" {
+		if a, b, ok := twiceAMonth(cs); ok {
+			c = &cadence{"twice a month", c.lo, c.hi, 2}
+			next = nextOn(b, last.date)
+			if n := nextOn(a, last.date); n.Before(next) {
+				next = n
+			}
+		}
+	}
 	minCount := 3
 	if c.lo >= 350 {
 		minCount = 2
