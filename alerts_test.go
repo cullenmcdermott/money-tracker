@@ -123,6 +123,45 @@ func TestAwayFromHome(t *testing.T) {
 	}
 }
 
+// TestHomeState covers the configured home from JEV_HOME_LOCATION, the guessed fallback and its minimum.
+func TestHomeState(t *testing.T) {
+	for loc, want := range map[string]string{
+		"Denver, Colorado":        "CO",
+		"denver, co":              "CO",
+		"Springfield, New Mexico": "NM",
+		"Elkins, West Virginia":   "WV",
+		"Boise":                   "",
+		"123 Main St Suite 4":     "",
+	} {
+		t.Setenv("JEV_HOME_LOCATION", loc)
+		if got := configuredHomeState(); got != want {
+			t.Errorf("configuredHomeState(%q) = %q, want %q", loc, got, want)
+		}
+	}
+	f := newAlertFixture() // weekly CO charges through summer
+	for _, x := range [][2]string{{"Denver, CO", "CO"}, {"Boise, Idaho", "ID"}, {"Elkins, West Virginia", "WV"}} {
+		t.Setenv("JEV_HOME_LOCATION", x[0])
+		if got := homeState(f.txs, f.today); got != x[1] {
+			t.Errorf("homeState with JEV_HOME_LOCATION=%q = %q, want %q", x[0], got, x[1])
+		}
+	}
+	t.Setenv("JEV_HOME_LOCATION", "Boise") // no state, so back to the guess
+	if got := homeState(f.txs, f.today); got != "CO" {
+		t.Errorf("guessed home = %q, want CO", got)
+	}
+	var few []alertTx
+	for i := range 4 {
+		few = append(few, alertTx{desc: fmt.Sprintf("SUMMIT HOTEL PARK CITY %d UT", i), date: f.today})
+	}
+	if got := homeState(few, f.today); got != "" {
+		t.Errorf("home from %d charges = %q, want unknown", len(few), got)
+	}
+	few = append(few, alertTx{desc: "FUEL STOP #9 PRICE UT", date: f.today})
+	if got := homeState(few, f.today); got != "UT" {
+		t.Errorf("home from %d charges = %q, want UT", len(few), got)
+	}
+}
+
 func TestSpendingPace(t *testing.T) {
 	d := func(s string) time.Time { v, _ := time.Parse(time.DateOnly, s); return v }
 	var txs []alertTx

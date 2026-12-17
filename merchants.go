@@ -49,6 +49,41 @@ var (
 
 func isState(word string) bool { return len(word) == 2 && strings.Contains(usStates, " "+word+" ") }
 
+var usStateNames = map[string]string{
+	"alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO",
+	"connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+	"illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+	"maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+	"missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV", "new hampshire": "NH", "new jersey": "NJ",
+	"new mexico": "NM", "new york": "NY", "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+	"oregon": "OR", "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC", "south dakota": "SD",
+	"tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA", "washington": "WA",
+	"west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+}
+
+// stateAtEnd is the 2-letter code of the US state the text ends with, in any case, as a full state name or a
+// 2-letter code ("Denver, Colorado" or "Denver, CO"); two-word states match as a whole, so West Virginia is
+// not Virginia. "" if the text ends with no recognizable US state.
+func stateAtEnd(raw string) string {
+	fields := strings.Fields(merchantJunk.ReplaceAllString(strings.ToLower(raw), " "))
+	n := len(fields)
+	if n == 0 {
+		return ""
+	}
+	if n >= 2 {
+		if st, ok := usStateNames[fields[n-2]+" "+fields[n-1]]; ok {
+			return st
+		}
+	}
+	if st, ok := usStateNames[fields[n-1]]; ok {
+		return st
+	}
+	if isState(fields[n-1]) {
+		return strings.ToUpper(fields[n-1])
+	}
+	return ""
+}
+
 // chargeState is the US state a bank description ends with ("SAFEWAY #1234 DENVER CO" -> "CO"), else "".
 func chargeState(raw string) string {
 	fields := strings.Fields(merchantJunk.ReplaceAllString(strings.ToLower(raw), " "))

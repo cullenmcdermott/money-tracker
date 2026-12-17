@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ const (
 	alertAwayDays     = 3     // a charge out of state needs another merchant in that state within this many days
 	alertAwayHold     = 2     // days before an away charge is judged, so the rest of a trip can arrive
 	alertHomeDays     = 90    // home is the most common state among located charges in this many days
+	alertHomeMin      = 5     // a guessed home state needs this many charges naming it, else home stays unknown
 	alertPaceDay      = 7     // first day of the month a pace alert can fire
 	alertPaceMin      = 5000  // a category's usual month must be at least this...
 	alertPaceOver     = 10000 // ...and spending so far at least this much (and 25%) above the usual by this day
@@ -58,6 +60,11 @@ func detectChargeAlerts(txs []alertTx, first map[string]time.Time, bases map[str
 	}
 	from, judgeAway := today.AddDate(0, 0, -alertWindowDays), today.AddDate(0, 0, -alertAwayHold)
 	home := homeState(txs, today)
+	// A configured home is a fact; a guessed one is only the best guess from a handful of charges.
+	homeWording := "home looks like"
+	if configuredHomeState() != "" {
+		homeWording = "home is"
+	}
 	seen := map[string][]int64{} // merchant -> earlier amounts
 	fresh := make([]bool, len(txs))
 	for i, t := range txs {
@@ -88,14 +95,19 @@ func detectChargeAlerts(txs []alertTx, first map[string]time.Time, bases map[str
 			}
 		}
 		if st := chargeState(t.desc); st != "" && home != "" && st != home && !bases[t.merchant] && !t.date.After(judgeAway) && alone(txs, t, st) {
-			add("away", t, "", fmt.Sprintf("Charged in %s, with no other charges there within %d days (home looks like %s)", st, alertAwayDays, home))
+			add("away", t, "", fmt.Sprintf("Charged in %s, with no other charges there within %d days (%s %s)", st, alertAwayDays, homeWording, home))
 		}
 	}
 	return out
 }
 
-// homeState is the most common state among located charges in the last alertHomeDays days.
+// homeState is the home state: the state in JEV_HOME_LOCATION when it names one, else the most common state
+// among located charges in the last alertHomeDays days, kept only when alertHomeMin charges name it. "" means
+// unknown, which turns the away detector off.
 func homeState(txs []alertTx, today time.Time) string {
+	if st := configuredHomeState(); st != "" {
+		return st
+	}
 	n := map[string]int{}
 	best := ""
 	for _, t := range txs {
@@ -105,7 +117,16 @@ func homeState(txs []alertTx, today time.Time) string {
 			}
 		}
 	}
+	if n[best] < alertHomeMin {
+		return ""
+	}
 	return best
+}
+
+// configuredHomeState is the state JEV_HOME_LOCATION names at its end ("Denver, Colorado" or "Denver, CO"),
+// in any case; "" when unset or ending in no recognizable US state.
+func configuredHomeState() string {
+	return stateAtEnd(os.Getenv("JEV_HOME_LOCATION"))
 }
 
 // alone reports whether no other merchant charged in state st within alertAwayDays of t, on any account.

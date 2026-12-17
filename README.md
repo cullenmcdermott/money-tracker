@@ -225,7 +225,7 @@ money-tracker import-statements [--account <account id or last digits>] [--dry-r
 | `ASSESSOR_URL` | unset | A county assessor's public ArcGIS parcel layer query endpoint (`…/FeatureServer/<layer>/query`). Turns on daily home value refresh for property accounts imported with `import-monarch --property`. |
 | `ASSESSOR_FIELDS` | `PARCEL,TOTALVALUE,PROPYEAR` | That layer's parcel number, total assessed value and tax year fields, comma-separated. |
 | `JEV_API_KEY` | unset | Turns Jev on. |
-| `JEV_HOME_LOCATION` | unset | For example `Denver, Colorado`. Lets Jev tell trips from local spending. |
+| `JEV_HOME_LOCATION` | unset | For example `Denver, Colorado`. Sets the home state for away alerts and lets Jev tell trips from local spending; works with or without `JEV_API_KEY`. |
 | `JEV_MIN_CONFIDENCE` | `0.5` | |
 | `JEV_MODEL`, `JEV_URL` | `jev-latest`, TypeSafe's endpoint | |
 | `JEV_PRICE_INPUT_PER_MTOK`, `JEV_PRICE_OUTPUT_PER_MTOK` | `0.042`, `0` | Used for the cost estimate in Settings. |
