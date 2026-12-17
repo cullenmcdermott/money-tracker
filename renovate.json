@@ -1,0 +1,13 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "regexManagers": [
+    {
+      "description": "Update SHA-pinned actions in Depot workflow files (Renovate only scans .github/workflows by default)",
+      "fileMatch": ["^\\.depot/workflows/[^/]+\\.yml$"],
+      "matchStrings": ["uses:\\s+(?<depName>[^\\s@]+)@(?<currentValue>[a-f0-9]{40})"],
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver-coerced"
+    }
+  ]
+}

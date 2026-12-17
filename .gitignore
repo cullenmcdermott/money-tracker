@@ -10,3 +10,7 @@ web/node_modules/
 .flox/log
 .claude/
 .impeccable/
+
+# Exported bank statements and transaction downloads should never be committed.
+*.csv
+*.pdf
