@@ -46,7 +46,7 @@ type recurring struct {
 	Kind     string `json:"kind"` // subscription, bill or income
 	Cadence  string `json:"cadence"`
 	Amount   int64  `json:"amount"`   // latest charge
-	Typical  int64  `json:"typical"`  // median charge
+	Typical  int64  `json:"typical"`  // median of the last 3 charges (latest charge for yearly cadences, whole history for income)
 	Monthly  int64  `json:"monthly"`  // typical charge normalized to a month; for income, the last 6 months' average
 	Previous *int64 `json:"previous"` // the steady amount before the latest charge changed it, else null
 	Low      int64  `json:"low"`      // bills: the smallest and largest charge in the last 12 months
@@ -119,15 +119,19 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 	}
 	last := cs[len(cs)-1]
 	// After a price change, the median over all history keeps the old price until half the charges are at the
-	// new one, so Typical and Monthly follow the last 3 charges instead (yearly prices drift, latest only).
-	recent := slices.Clone(amts)
-	if len(recent) > 3 {
-		recent = recent[len(recent)-3:]
-	}
-	slices.Sort(recent)
-	typical := recent[len(recent)/2]
-	if c.lo >= 350 {
-		typical = last.amount
+	// new one, so subscriptions and bills base Typical and Monthly on the last 3 charges instead (yearly prices
+	// drift, latest only). Income keeps the whole history: deposits vary, and the averages below tell that story.
+	typical := history
+	if kind != "income" {
+		recent := slices.Clone(amts)
+		if len(recent) > 3 {
+			recent = recent[len(recent)-3:]
+		}
+		slices.Sort(recent)
+		typical = recent[len(recent)/2]
+		if c.lo >= 350 {
+			typical = last.amount
+		}
 	}
 	period := (c.lo + c.hi) / 2
 	next := last.date.AddDate(0, 0, period)
