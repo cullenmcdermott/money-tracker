@@ -62,7 +62,7 @@ func TestPlanBaseline(t *testing.T) {
 			('int','sav','2026-05-31',15000,'INTEREST PAYMENT')`); err != nil {
 		t.Fatal(err)
 	}
-	b, err := a.planBaseline(context.Background(), today)
+	b, err := a.planProjectionBaseline(context.Background(), today)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +465,12 @@ func TestResolvePlan(t *testing.T) {
 	doc.Accounts["ira"] = planAccountDoc{Include: &leftOut}
 	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.06) > 1e-9 {
 		t.Errorf("swing without the stock account = %v, want 0.06", got)
+	}
+	// The part of a balance the holdings don't cover counts as stock, like unclassified: an investment
+	// account whose brokerage sends no holdings gives 0.18, not 0.
+	base.allocs = nil
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.18) > 1e-9 {
+		t.Errorf("swing with no holdings = %v, want 0.18", got)
 	}
 }
 
