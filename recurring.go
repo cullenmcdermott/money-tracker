@@ -26,6 +26,11 @@ var cadences = []cadence{
 	{"yearly", 350, 380, 1.0 / 12},
 }
 
+// Bills on two fixed days of the month (the 1st and the 15th) have gaps of 12 to 19 days, which
+// straddle "every 2 weeks", so the gap alone can't place them. twiceAMonth tells the schedules
+// apart by the days: a true two-week drifts across the month, a semi-monthly returns to the same two.
+var twiceMonthly = cadence{"twice a month", 12, 19, 2}
+
 // Paychecks come every 2 weeks or twice a month, whose gaps (12 to 19 days) straddle the "every 2 weeks" band,
 // so income treats them as one cadence, named by the median gap.
 var incomeCadences = []cadence{cadences[0], {"every 2 weeks", 12, 19, 26.0 / 12}, cadences[2], cadences[3], cadences[4]}
@@ -45,10 +50,10 @@ type charge struct {
 func twiceAMonth(cs []charge) (int, int, bool) {
 	near := func(x time.Time, anchor int) bool {
 		dd := x.Day() - anchor
-		if days := time.Date(x.Year(), x.Month()+1, 0, 0, 0, 0, 0, x.Location()).Day(); dd > 15 {
-			dd -= days // day 30 against an anchor of 1 is next month's start, not 29 days late
+		if dd > 15 {
+			dd -= time.Date(x.Year(), x.Month()+1, 0, 0, 0, 0, 0, x.Location()).Day() // day 30 against an anchor of 1 is next month's start, not 29 days late
 		} else if dd < -15 {
-			dd += days
+			dd += time.Date(x.Year(), x.Month(), 0, 0, 0, 0, 0, x.Location()).Day() // day 1 against an anchor of 31 is the previous month's, one day into this one
 		}
 		return dd >= -3 && dd <= 3
 	}
@@ -61,12 +66,20 @@ func twiceAMonth(cs []charge) (int, int, bool) {
 	return a, b, true
 }
 
-// nextOn is the next date falling on day-of-month k after d, rolling into next month once k has passed.
+// nextOn is the next date falling on day-of-month k after d, rolling into next month once k has
+// passed. A month too short for day k (the 31st in September) takes its last day instead.
 func nextOn(k int, d time.Time) time.Time {
-	if n := d.AddDate(0, 0, k-d.Day()); n.After(d) {
-		return n
+	y, m := d.Year(), int(d.Month())
+	for range 3 {
+		last := time.Date(y, time.Month(m)+1, 0, 0, 0, 0, 0, d.Location()).Day()
+		if n := time.Date(y, time.Month(m), min(k, last), 0, 0, 0, 0, d.Location()); n.After(d) {
+			return n
+		}
+		if m++; m > 12 {
+			y, m = y+1, 1
+		}
 	}
-	return d.AddDate(0, 1, k-d.Day())
+	return d.AddDate(0, 3, 0) // unreachable: any date in the next month is after d
 }
 
 type recurring struct {
@@ -113,6 +126,13 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 	for i := range bands {
 		if g := med[len(med)/2]; g >= bands[i].lo && g <= bands[i].hi {
 			c = &bands[i]
+		}
+	}
+	// A median of 12 to 19 days outside the two-week band (the 1st and the 13th swing between 12 and
+	// 19) fits no cadence, but semi-monthly bills live there: only the days confirm it, below.
+	if kind != "income" && c == nil {
+		if g := med[len(med)/2]; g >= 12 && g <= 19 {
+			c = &twiceMonthly
 		}
 	}
 	// Two charges only prove a yearly schedule; anything more frequent needs a third to show a pattern.
@@ -165,15 +185,31 @@ func detectRecurring(cs []charge, today time.Time, kind string) (recurring, bool
 	}
 	period := (c.lo + c.hi) / 2
 	next := last.date.AddDate(0, 0, period)
-	// Bills on two fixed days of the month (the 1st and the 15th) also land in the two-week band, with
-	// gaps straddling it. What tells them apart is the days: a true two-week schedule drifts across the
-	// month, a semi-monthly one always comes back to the same two.
-	if kind != "income" && c.name == "every 2 weeks" {
-		if a, b, ok := twiceAMonth(cs); ok {
-			c = &cadence{"twice a month", c.lo, c.hi, 2}
-			next = nextOn(b, last.date)
-			if n := nextOn(a, last.date); n.Before(next) {
-				next = n
+	if kind != "income" && c.name == "twice a month" {
+		// The median only reached this band's width, so the days have to confirm it.
+		a, b, ok := twiceAMonth(cs)
+		if !ok {
+			return recurring{}, false
+		}
+		next = nextOn(b, last.date)
+		if n := nextOn(a, last.date); n.Before(next) {
+			next = n
+		}
+	} else if kind != "income" && c.name == "every 2 weeks" {
+		// A steady 14-day pace can sit inside the two-day window for a while (the 6th, the 20th and the
+		// 3rd all fall near one of the first two charges); a semi-monthly pair's gaps alternate with the
+		// month's length, so only relabel when the pace isn't steady.
+		steady := true
+		for _, g := range gaps[1:] {
+			steady = steady && g == gaps[0]
+		}
+		if !steady {
+			if a, b, ok := twiceAMonth(cs); ok {
+				c = &twiceMonthly
+				next = nextOn(b, last.date)
+				if n := nextOn(a, last.date); n.Before(next) {
+					next = n
+				}
 			}
 		}
 	}
