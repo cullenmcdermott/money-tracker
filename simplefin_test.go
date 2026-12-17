@@ -178,16 +178,16 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatalf("sync: HTTP %d %s", response.Code, response.Body.String())
 	}
-	if len(windows) != 3 || filters[2] != "" || windows[2][0] < now.Add(-14*24*time.Hour).Unix()-60 || windows[2][0] > now.Add(-14*24*time.Hour).Unix()+60 {
-		t.Errorf("repeat sync should read from 14 days before the last one: %v", windows)
+	if len(windows) != 3 || filters[2] != "" || windows[2][0] < now.Add(-44*24*time.Hour).Unix()-60 || windows[2][0] > now.Add(-44*24*time.Hour).Unix()+60 {
+		t.Errorf("repeat sync should read from 44 days before the last one: %v", windows)
 	}
-	// A row still pending from 30 days ago is read again, back to its date.
-	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES('old-hold','sf:checking',$1,-500,'SHARESALE',true)`, now.Add(-30*24*time.Hour).Format(time.DateOnly)); err != nil {
+	// A row still pending from 60 days ago is read again, back to its date.
+	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES('old-hold','sf:checking',$1,-500,'SHARESALE',true)`, now.Add(-60*24*time.Hour).Format(time.DateOnly)); err != nil {
 		t.Fatal(err)
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if want := now.Add(-30 * 24 * time.Hour).Truncate(24 * time.Hour).Unix(); response.Code != 200 || len(windows) != 4 || windows[3][0] != want {
+	if want := now.Add(-60 * 24 * time.Hour).Truncate(24 * time.Hour).Unix(); response.Code != 200 || len(windows) != 5 || windows[3][0] != want || windows[4][0] != want+45*24*60*60 {
 		t.Errorf("sync with an old pending row: HTTP %d, windows %v, want a start of %d", response.Code, windows, want)
 	}
 	var stale int // not sent again, so it was a hold that went away
@@ -203,7 +203,7 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if response.Code != 200 || len(windows) != 6 {
+	if response.Code != 200 || len(windows) != 7 {
 		t.Errorf("stale sync: HTTP %d, windows %v", response.Code, windows)
 	}
 	response = httptest.NewRecorder()
@@ -220,7 +220,7 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if response.Code != 200 || len(windows) != 9 || filters[6] != "" || filters[7] != "credit" || filters[8] != "credit" || windows[8][1] != windows[6][0] {
+	if response.Code != 200 || len(windows) != 9 || filters[7] != "" || filters[8] != "credit" || windows[8][1] != windows[7][0] {
 		t.Errorf("new account backfill: HTTP %d, windows %v, filters %q", response.Code, windows, filters)
 	}
 	var creditBalance int64
@@ -250,6 +250,37 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
 	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "limit of 24 requests") || len(windows) != 9 {
 		t.Errorf("sync over budget: HTTP %d %s, windows %v", response.Code, response.Body.String(), windows)
+	}
+}
+
+// A normal daily sync is still one accounts request: 44 days back to the last sync plus the day added at
+// the end is a single 45-day window, so the request budget does not change.
+func TestDailySyncMakesOneRequest(t *testing.T) {
+	now := time.Now().UTC()
+	var windows [][2]int64
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
+		end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
+		windows = append(windows, [2]int64{start, end})
+		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
+	})
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE items SET last_synced_at=$1 WHERE id=$2`, now.Add(-2*time.Hour).Format(time.RFC3339), simplefinItemID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(windows) != 1 {
+		t.Fatalf("daily sync made %d accounts requests: %v", len(windows), windows)
+	}
+	if span := windows[0][1] - windows[0][0]; span != 45*24*60*60 {
+		t.Errorf("daily sync window spans %d seconds; want one 45-day request", span)
+	}
+	if want := now.Add(-2 * time.Hour).Truncate(time.Second).Add(-44 * 24 * time.Hour).Unix(); windows[0][0] != want {
+		t.Errorf("daily sync starts at %d; want 44 days before the last sync, %d", windows[0][0], want)
 	}
 }
 

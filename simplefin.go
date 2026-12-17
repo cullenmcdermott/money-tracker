@@ -336,8 +336,9 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 	today := now.Truncate(24 * time.Hour)
 	end := now.Add(24 * time.Hour)
 	floor := now.Add(-89 * 24 * time.Hour)
-	// After the first sync, only re-read 14 days before the last one (pending charges post late); accounts we have
-	// never seen get the rest of their history in a second pass below.
+	// After the first sync, only re-read 44 days before the last one (pending charges post late, and an institution
+	// can stay down for weeks while last_synced_at still advances); accounts we have never seen get the rest of
+	// their history in a second pass below.
 	start := floor
 	var lastSynced sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT last_synced_at FROM items WHERE id=$1`, itemID).Scan(&lastSynced); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -348,7 +349,7 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 		if err != nil {
 			return "", fmt.Errorf("invalid last sync time: %w", err)
 		}
-		if since := last.Add(-14 * 24 * time.Hour); since.After(start) {
+		if since := last.Add(-44 * 24 * time.Hour); since.After(start) {
 			start = since
 		}
 		// A row still pending from before that is read again until it posts (brokerage sales can stay pending
@@ -362,6 +363,11 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			if d.Before(floor) {
 				start = floor
 			}
+		}
+		// 44 days back plus the day added at the end is one 45-day request; pull the end in to that unless
+		// it would drop anything from before now.
+		if limit := start.Add(45 * 24 * time.Hour); end.After(limit) && !limit.Before(now) {
+			end = limit
 		}
 	}
 	// The delete below must only clear days the fetch fully covers: it starts at start's time of day, so when
