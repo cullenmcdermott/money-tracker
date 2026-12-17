@@ -113,6 +113,64 @@ func TestDetectRecurringKinds(t *testing.T) {
 	}
 }
 
+func TestRecurringTwiceAMonth(t *testing.T) {
+	d := func(s string) time.Time { v, _ := time.Parse(time.DateOnly, s); return v }
+	today := d("2026-09-20")
+	// A year of charges on the 1st and the 15th.
+	var semi []charge
+	for m := range 9 {
+		semi = append(semi, charge{time.Date(2026, time.Month(m+1), 1, 0, 0, 0, 0, time.UTC), 4200},
+			charge{time.Date(2026, time.Month(m+1), 15, 0, 0, 0, 0, time.UTC), 4200})
+	}
+	if r, ok := detectRecurring(semi, today, "bill"); !ok || r.Cadence != "twice a month" || r.Monthly != 8400 || r.Next != "2026-10-01" {
+		t.Errorf("the 1st and the 15th = %+v, %v", r, ok)
+	}
+	// The 2nd and the 17th, moved onto weekdays when they fall on a weekend: May 2 and 17 land on a
+	// Saturday and a Sunday, Aug 2 on a Sunday.
+	weekend := []string{"2026-01-02", "2026-01-17", "2026-02-02", "2026-02-17", "2026-03-02", "2026-03-17",
+		"2026-04-02", "2026-04-17", "2026-05-01", "2026-05-15", "2026-06-02", "2026-06-17",
+		"2026-07-02", "2026-07-17", "2026-08-03", "2026-08-17", "2026-09-02", "2026-09-17"}
+	var shifted []charge
+	for _, s := range weekend {
+		shifted = append(shifted, charge{d(s), 6300})
+	}
+	if r, ok := detectRecurring(shifted, today, "bill"); !ok || r.Cadence != "twice a month" || r.Next != "2026-10-02" {
+		t.Errorf("the 2nd and the 17th = %+v, %v", r, ok)
+	}
+	// A true 14-day schedule drifts across the days of the month and stays every 2 weeks.
+	var biweekly []charge
+	for day := d("2026-01-06"); !day.After(today); day = day.AddDate(0, 0, 14) {
+		biweekly = append(biweekly, charge{day, 2500})
+	}
+	if r, ok := detectRecurring(biweekly, today, "bill"); !ok || r.Cadence != "every 2 weeks" {
+		t.Errorf("every 14 days = %+v, %v", r, ok)
+	}
+	// Three charges at a steady 14-day pace sit inside the two-day window by luck (the 3rd falls
+	// near the 6th), not a schedule: they stay every 2 weeks until the pace proves otherwise.
+	if r, ok := detectRecurring([]charge{{d("2026-01-06"), 2500}, {d("2026-01-20"), 2500}, {d("2026-02-03"), 2500}}, today, "bill"); !ok || r.Cadence != "every 2 weeks" {
+		t.Errorf("a short every-14-days run = %+v, %v", r, ok)
+	}
+	// The 1st and the 13th: gaps of 12 to 19 days, wider than the two-week band.
+	var wide []charge
+	for m := range 9 {
+		wide = append(wide, charge{time.Date(2026, time.Month(m+1), 1, 0, 0, 0, 0, time.UTC), 2700},
+			charge{time.Date(2026, time.Month(m+1), 13, 0, 0, 0, 0, time.UTC), 2700})
+	}
+	if r, ok := detectRecurring(wide, today, "bill"); !ok || r.Cadence != "twice a month" || r.Next != "2026-10-01" {
+		t.Errorf("the 1st and the 13th = %+v, %v", r, ok)
+	}
+	// The 15th and the last day of the month: months too short for the 31st roll onto their last day,
+	// so Next is the 15th, not an overflowed date.
+	var eom []charge
+	for m := range 9 {
+		eom = append(eom, charge{time.Date(2026, time.Month(m+1), 15, 0, 0, 0, 0, time.UTC), 5100},
+			charge{time.Date(2026, time.Month(m+2), 0, 0, 0, 0, 0, time.UTC), 5100})
+	}
+	if r, ok := detectRecurring(eom, d("2026-10-05"), "bill"); !ok || r.Cadence != "twice a month" || r.Next != "2026-10-15" {
+		t.Errorf("the 15th and month-end = %+v, %v", r, ok)
+	}
+}
+
 func TestRecurringEndpoint(t *testing.T) {
 	a := categoryApp(t)
 	// Two raw keys merged into one merchant form one monthly series; a transfer and a deposit on the same key don't count.
