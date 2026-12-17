@@ -113,7 +113,7 @@ Only charges from the last 14 days are checked, and new-merchant, amount and tes
 
 ## Smart suggestions (Jev, optional)
 
-Set `JEV_API_KEY` to let Jev answer what your own history and keyword rules can't. It is off by default. Answers are saved per merchant, and those below `JEV_MIN_CONFIDENCE` are shown as low-confidence guesses. Settings shows the token usage and estimated cost.
+Set `JEV_API_KEY` to let Jev answer what your own history and keyword rules can't. It is off by default. After each successful sync, Jev is asked about the new merchants the local rules can't place; opening Review only reads the saved answers, so it never waits on Jev. **Ask Jev again** forgets the saved answers of merchants you haven't categorized yet and asks again in the background — new suggestions appear in a few minutes. Answers are saved per merchant, and those below `JEV_MIN_CONFIDENCE` are shown as low-confidence guesses. Settings shows the token usage and estimated cost.
 
 Requests are batched, up to 20 questions each. Exactly what is sent:
 

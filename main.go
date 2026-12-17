@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,9 @@ type app struct {
 	simplefin simplefinClient
 	jev       *jevClient       // nil = Jev off
 	now       func() time.Time // nil = time.Now
+	// jevAsk serializes the Jev merchant-asking step: the post-sync run and the background
+	// "Ask Jev again" run share it, so only one asks at a time.
+	jevAsk sync.Mutex
 }
 
 // clock is a.now() when set, else time.Now, so an app built without a clock still works.

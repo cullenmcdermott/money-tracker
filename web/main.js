@@ -1582,7 +1582,7 @@ async function loadReview() {
   paintReview()
 }
 function review() {
-  return `${banner()}<div class="pagehead"><h1>Review</h1><span class="muted" id="rvcount"></span>${D.config.jev_enabled ? `<button class="btn ghost sm" data-act="rvrejev" style="margin-left:auto" title="Jev's answers are saved per merchant. This forgets them and asks again, e.g. after you add categories.">Ask Jev again</button>` : ''}</div>
+  return `${banner()}<div class="pagehead"><h1>Review</h1><span class="muted" id="rvcount"></span>${D.config.jev_enabled ? `<button class="btn ghost sm" data-act="rvrejev" style="margin-left:auto" title="Jev's answers are saved per merchant. This forgets them for merchants you have not categorized yet and asks again in the background, e.g. after you add categories.">Ask Jev again</button>` : ''}</div>
   <p class="notecap">Uncategorized spending across all months, grouped by merchant, largest first. Accepting a merchant categorizes every one of its uncategorized transactions. Transfers and pending items are left out.</p>
   <div id="rvroot"></div>`
 }
@@ -1757,7 +1757,7 @@ document.addEventListener('click', e => {
   else if (a === 'rvexp') { const g = rvGroup(id); g.open = !g.open; repaintGroup(g, '.gexp') }
   else if (a === 'rvnewcancel') { const g = rvGroup(id); g.newing = false; repaintGroup(g, '.fsel') }
   else if (a === 'rvretry') { R.err = ''; loadReview() }
-  else if (a === 'rvrejev') { el.disabled = true; send('DELETE', '/suggestions/jev').then(() => api('/config')).then(c => { D.config = c; R.loaded = false; loadReview() }, err => { R.err = err.message; paintReview() }) }
+  else if (a === 'rvrejev') { el.disabled = true; send('DELETE', '/suggestions/jev').then(() => { toast('Asked Jev — new suggestions will appear in a few minutes.'); return api('/config') }).then(c => { D.config = c; R.loaded = false; loadReview() }, err => { R.err = err.message; paintReview() }) }
   else if (a === 'newsave') { const v = $('#newcat')?.value.trim(); if (v) applyCat(el.dataset.id, v, $('#always')?.checked); else $('#newcat')?.focus() }
   else if (a === 'msort') { M.sort = el.dataset.v; document.querySelectorAll('[data-act="msort"]').forEach(b => b.setAttribute('aria-pressed', b === el)); paintMerchants() }
   else if (a === 'mren') { M.editing = el.dataset.k; M.editErr = ''; paintMerchants(); const i = $('#mrn'); i?.focus(); i?.select() }

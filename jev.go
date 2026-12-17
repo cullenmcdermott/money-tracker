@@ -210,32 +210,27 @@ func (s jevSource) reason(confidence float64) string {
 	return "Suggested by Jev"
 }
 
-// Suggest asks in batches. A failing batch stops asking; answers from earlier batches are kept, and
-// only a failure with nothing answered is returned as an error (the caller logs it and falls through).
-func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, categories []CategoryChoice) (map[string]Suggestion, error) {
-	criteria := make(map[string]string, len(categories))
-	for _, c := range categories {
-		criteria[c.Name] = c.Description
-	}
+// saved returns the Jev answers already stored for keys, plus every key with a stored row: a stored
+// "no confident answer" (empty category) still counts as asked, so the merchant is not asked again.
+func (s jevSource) saved(ctx context.Context, keys []string) (map[string]Suggestion, map[string]bool, error) {
 	out := make(map[string]Suggestion)
-	keys := make([]string, len(samples))
-	for i, m := range samples {
-		keys[i] = m.Key
+	asked := map[string]bool{}
+	if len(keys) == 0 {
+		return out, asked, nil
 	}
-	// One query and one insert per batch: answers for a long history are thousands of rows, and a round trip each
+	// One query for the whole batch: answers for a long history are thousands of rows, and a round trip each
 	// (an autocommit waiting on the replicas) took most of a minute.
 	rows, err := s.db.QueryContext(ctx, `SELECT merchant_key,category,confidence,probabilities FROM jev_suggestions WHERE merchant_key=ANY($1)`, keys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	asked := map[string]bool{}
 	for rows.Next() {
 		var key string
 		var g Suggestion
 		var probs []byte
 		if err := rows.Scan(&key, &g.Category, &g.Confidence, &probs); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		asked[key] = true
 		if g.Category != "" {
@@ -246,6 +241,24 @@ func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, catego
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return out, asked, nil
+}
+
+// Suggest asks in batches. A failing batch stops asking; answers saved by earlier batches are kept, and
+// a failure with nothing answered in this call is returned as an error (the caller logs it).
+func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, categories []CategoryChoice) (map[string]Suggestion, error) {
+	criteria := make(map[string]string, len(categories))
+	for _, c := range categories {
+		criteria[c.Name] = c.Description
+	}
+	keys := make([]string, len(samples))
+	for i, m := range samples {
+		keys[i] = m.Key
+	}
+	out, asked, err := s.saved(ctx, keys)
+	if err != nil {
 		return nil, err
 	}
 	var ask []MerchantSample
@@ -254,10 +267,11 @@ func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, catego
 			ask = append(ask, m)
 		}
 	}
-	samples = ask
-	if len(samples) == 0 {
+	if len(ask) == 0 {
 		return out, nil
 	}
+	samples = ask
+	answered := 0 // answers from batches asked in this call; already-saved ones are not progress
 	household, err := s.household(ctx)
 	if err != nil {
 		return nil, err
@@ -287,12 +301,13 @@ func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, catego
 		}
 		got, err := s.j.choices(ctx, state, qs)
 		if err != nil {
-			if len(out) == 0 {
+			if answered == 0 {
 				return nil, err
 			}
-			log.Printf("suggestion source jev: %v (keeping %d earlier answers)", err, len(out))
+			log.Printf("suggestion source jev: %v (keeping %d earlier answers)", err, answered)
 			return out, nil
 		}
+		answered += len(got)
 		var ks, cats []string
 		var confs []float64
 		var probs []*string
@@ -316,6 +331,69 @@ func (s jevSource) Suggest(ctx context.Context, samples []MerchantSample, catego
 		}
 	}
 	return out, nil
+}
+
+// jevSaved is Jev's read-only side for GET /api/suggestions: only the answers already stored, never an ask
+// and never a write. Jev is asked about new merchants after each sync instead (see jevMerchants).
+type jevSaved struct{ s jevSource }
+
+func (jevSaved) Name() string { return "jev" }
+
+func (s jevSaved) Suggest(ctx context.Context, samples []MerchantSample, _ []CategoryChoice) (map[string]Suggestion, error) {
+	keys := make([]string, len(samples))
+	for i, m := range samples {
+		keys[i] = m.Key
+	}
+	out, _, err := s.s.saved(ctx, keys)
+	return out, err
+}
+
+// jevMerchants asks Jev about the uncategorized merchants that history and keywords cannot answer and that
+// have no saved answer, in the same batches jevSource uses. It runs after each successful sync and after
+// "Ask Jev again" (in the background, on its own context); the shared jevAsk lock keeps one run at a time.
+// Failures are logged and never returned: a sync never fails because Jev did.
+func (a *app) jevMerchants(ctx context.Context) {
+	if a.jev == nil {
+		return
+	}
+	a.jevAsk.Lock()
+	defer a.jevAsk.Unlock()
+	if err := a.askJevMerchants(ctx); err != nil {
+		log.Printf("jev suggestions: %v", a.jev.redact(err))
+	}
+}
+
+func (a *app) askJevMerchants(ctx context.Context) error {
+	samples, err := a.uncategorizedSamples(ctx)
+	if err != nil {
+		return err
+	}
+	names, err := a.categoryNames(ctx)
+	if err != nil {
+		log.Printf("suggestions: categories: %v", err)
+		names = defaultCategories
+	}
+	choices := categoryChoices(names)
+	remaining := samples
+	for _, src := range []SuggestionSource{historySource{a.db}, keywordSource{}} {
+		got, err := src.Suggest(ctx, remaining, choices)
+		if err != nil {
+			return err
+		}
+		var next []MerchantSample
+		for _, s := range remaining {
+			if _, ok := got[s.Key]; !ok {
+				next = append(next, s)
+			}
+		}
+		remaining = next
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+	// jevSource skips merchants with a stored row (even an empty category) and saves each batch as it goes.
+	_, err = jevSource{a.jev, a.db}.Suggest(ctx, remaining, choices)
+	return err
 }
 
 var accountTypeDescriptions = map[string]string{
