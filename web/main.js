@@ -460,9 +460,9 @@ function paintTx() {
 const clearHTML = () => filtersActive() ? `<button class="btn ghost clr" data-act="txclear">${icon('x', 16)}Clear</button>` : ''
 const cashAcct = t => t.account_type === 'depository' || t.account_type === 'credit'
 function catCell(t) {
-  if (t.transfer) return '<span class="dot" style="background:var(--cat-transfer)"></span>Transfer'
-  if (!cashAcct(t)) return '<span class="dot" style="background:var(--cat-transfer)"></span>Not in cash flow'
   if (state.editing === t.id) return editorHTML(t)
+  if (t.transfer) return `<button class="catbtn" data-act="pick" data-id="${esc(t.id)}" aria-label="Transfer, options for ${esc(t.merchant || t.name)}"><span class="dot" style="background:var(--cat-transfer)"></span>Transfer</button>`
+  if (!cashAcct(t)) return '<span class="dot" style="background:var(--cat-transfer)"></span>Not in cash flow'
   const label = catName(t.category)
   if (t.category === '') return `<button class="uncat" data-act="pick" data-id="${esc(t.id)}" aria-label="Uncategorized, choose a category for ${esc(t.merchant || t.name)}">Uncategorized ${icon('chevD', 14)}</button>`
   return `<button class="catbtn" data-act="pick" data-id="${esc(t.id)}" aria-label="${esc(label)}, change category for ${esc(t.merchant || t.name)}"><span class="dot" style="background:${catColor(t.category)}"></span>${esc(label)}</button>`
@@ -470,6 +470,9 @@ function catCell(t) {
 function editorHTML(t) {
   const names = D.cats.includes(t.category) || t.category === '' ? D.cats : [...D.cats, t.category]
   const pattern = (t.merchant || t.name).trim().slice(0, 60)
+  if (t.transfer) return `<div class="editor">Paired with the other side of this transfer.
+    <button class="btn ghost sm" data-act="unpair" data-id="${esc(t.id)}">Not a transfer</button>
+    <button class="linkbtn" data-act="pickcancel">Cancel</button></div>`
   if (state.editNew) return `<div class="editor"><input class="fsel newcat" id="newcat" maxlength="60" placeholder="New category name" autocomplete="off" aria-label="New category name for ${esc(t.merchant || t.name)}" data-id="${esc(t.id)}">
     <button class="btn sm" data-act="newsave" data-id="${esc(t.id)}">Save</button>
     <label class="always"><input type="checkbox" id="always"> Always use this for ${esc(pattern)}</label>
@@ -1937,6 +1940,12 @@ document.addEventListener('click', e => {
   else if (a === 'more') fetchTx('more')
   else if (a === 'pick') { state.editing = d.id; state.editNew = false; state.txMsg = null; paintTx(); $('.pick')?.focus() }
   else if (a === 'pickcancel') { state.editing = null; paintTx() }
+  else if (a === 'unpair') {
+    send('DELETE', '/transactions/' + encodeURIComponent(d.id) + '/transfer').then(() => {
+      state.editing = null; cache.clear(); state.perr = {}
+      state.txMsg = { t: 'Unpaired. These rows will stay separate.' }; fetchTx('keep')
+    }, e => { state.editing = null; state.txMsg = { t: `Could not unpair: ${e.message}`, err: true }; paintTx() })
+  }
   else if (a === 'acct') openAccount(d.id)
   else if (a === 'acctTx') { state.f = { ...blankF(), acct: d.id }; go('transactions') }
   else if (a === 'recq') { const r = D.recurring[+d.i]; state.f = { ...blankF(), q: r.name, flow: r.kind === 'income' ? 'in' : 'out' }; go('transactions') }

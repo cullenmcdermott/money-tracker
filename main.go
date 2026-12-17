@@ -471,6 +471,7 @@ func (a *app) routes() http.Handler {
 		})
 	})
 	a.categoryRoutes(mux)
+	a.unpairRoutes(mux)
 	a.accountRoutes(mux)
 	a.investmentRoutes(mux)
 	a.priceRoutes(mux)

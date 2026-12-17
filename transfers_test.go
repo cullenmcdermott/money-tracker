@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 )
 
@@ -353,5 +354,41 @@ func TestTransferRejectsPartialPair(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnpairTransfer(t *testing.T) {
+	db := transferDB(t)
+	t.Setenv("BACKUP_DIR", filepath.Join(t.TempDir(), "backups"))
+	transferRow(t, db, "out", "checking", "2026-09-01", -10000, 0)
+	transferRow(t, db, "in", "savings", "2026-09-03", 10000, 0)
+	runTransferMatch(t, db)
+	(&app{db: db}).call(t, "DELETE", "/api/transactions/out/transfer", nil, 200, nil)
+	for _, id := range []string{"out", "in"} {
+		if peer := transferPeer(t, db, id); peer.Valid {
+			t.Fatalf("%s transfer_id = %v after unpair", id, peer)
+		}
+	}
+	// The unpaired rows stay unpaired when matching runs again.
+	runTransferMatch(t, db)
+	for _, id := range []string{"out", "in"} {
+		if peer := transferPeer(t, db, id); peer.Valid {
+			t.Fatalf("%s transfer_id = %v after rematch", id, peer)
+		}
+	}
+	// A backup and restore keep the flag on both rows.
+	path := makeBackup(t, db)
+	dst, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreLocked(context.Background(), dst, path); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"out", "in"} {
+		var flag bool
+		if err := dst.QueryRow(`SELECT no_transfer FROM transactions WHERE id=$1`, id).Scan(&flag); err != nil || !flag {
+			t.Fatalf("%s no_transfer after restore: %v %v", id, flag, err)
+		}
 	}
 }
