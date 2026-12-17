@@ -65,6 +65,7 @@ type mcpClient struct {
 	token  string
 	cache  string // token file
 	stderr io.Writer
+	fetch  func(*http.Request) (*http.Response, error) // nil = http.DefaultClient; the HTTP listener sets an in-process fetch (mcphttp.go)
 }
 
 func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -96,17 +97,22 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if json.Unmarshal(in.Bytes(), &req) != nil || req.ID == nil {
 			continue // notifications need no reply
 		}
-		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
-		if result, err := m.handle(req.Method, req.Params); err != nil {
-			resp["error"] = map[string]any{"code": -32601, "message": err.Error()}
-		} else {
-			resp["result"] = result
-		}
-		if out.Encode(resp) != nil {
+		if out.Encode(m.reply(req.ID, req.Method, req.Params)) != nil {
 			return 1
 		}
 	}
 	return 0
+}
+
+// reply builds the JSON-RPC envelope for one request: the handle() result, or a -32601 error.
+func (m *mcpClient) reply(id json.RawMessage, method string, params json.RawMessage) map[string]any {
+	resp := map[string]any{"jsonrpc": "2.0", "id": id}
+	if result, err := m.handle(method, params); err != nil {
+		resp["error"] = map[string]any{"code": -32601, "message": err.Error()}
+	} else {
+		resp["result"] = result
+	}
+	return resp
 }
 
 func (m *mcpClient) handle(method string, params json.RawMessage) (any, error) {
@@ -157,7 +163,11 @@ func (m *mcpClient) get(path string) (string, error) {
 		if m.token != "" {
 			req.Header.Set("Authorization", "Bearer "+m.token)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		do := http.DefaultClient.Do
+		if m.fetch != nil {
+			do = m.fetch
+		}
+		resp, err := do(req)
 		if err != nil {
 			return "", err
 		}
