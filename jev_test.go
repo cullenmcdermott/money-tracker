@@ -625,7 +625,8 @@ func TestConfigJevEnabled(t *testing.T) {
 }
 
 // TestJevAccuracy: the saved Jev answers are judged against the owner's own categories. Covers a match, a
-// mismatch, a merged merchant judged through its remembered category, and the merchants that must not count:
+// mismatch, a merged merchant judged through its merge target's remembered category and the root's transactions,
+// and the merchants that must not count:
 // one categorized only by a rule, one still uncategorized, one with an empty saved answer.
 func TestJevAccuracy(t *testing.T) {
 	a := categoryApp(t)
@@ -651,11 +652,11 @@ func TestJevAccuracy(t *testing.T) {
 	if err := applyRules(context.Background(), a.db); err != nil { // gamma garage becomes rule-categorized
 		t.Fatal(err)
 	}
+	// corner cafe is merged into main brew, so its answer is judged through the root's category.
 	if _, err := a.db.Exec(`INSERT INTO jev_suggestions(merchant_key,category,confidence) VALUES
 		('acme widgets','Shopping',0.95),
 		('beta books','Shopping',0.8),
-		('main brew','Dining',0.6),
-		('corner cafe','',0),
+		('corner cafe','Dining',0.6),
 		('gamma garage','Shopping',0.7),
 		('delta depot','Home',0.4),
 		('epsilon electronics','Shopping',0.95),
