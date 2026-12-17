@@ -41,6 +41,9 @@ type planAccount struct {
 	Unclear  int64 `json:"unclear"`
 	Internal int64 `json:"internal"`
 	Interest int64 `json:"interest"`
+	// HasCost is true when at least one synced holding carries a cost: a taxable withdrawal from the account is
+	// taxed on the share above that basis, not the 80% assumption.
+	HasCost bool `json:"has_cost"`
 }
 
 // planBaseline is what the data says, before the owner changes anything. Amounts in cents.
@@ -56,10 +59,11 @@ type planBaseline struct {
 	SurplusAccount string `json:"surplus_account"`
 	// The largest sources behind Income, a year each, so the owner can leave out pay that has stopped or money
 	// that came from their own accounts.
-	IncomeSources []planSource          `json:"income_sources"`
-	UnclearSales  []planEquitySale      `json:"unclear_sales"` // stock sales tied to neither an RSU vest nor an ESPP purchase
-	Accounts      []planAccount         `json:"accounts"`
-	allocs        map[string]allocation // each account's holdings by class, for the plan's market swing
+	IncomeSources []planSource            `json:"income_sources"`
+	UnclearSales  []planEquitySale        `json:"unclear_sales"` // stock sales tied to neither an RSU vest nor an ESPP purchase
+	Accounts      []planAccount           `json:"accounts"`
+	allocs        map[string]allocation   // each account's holdings by class, for the plan's market swing
+	costs         map[string]accountCosts // each account's synced holdings, for the tax on a withdrawal
 }
 
 type planSource struct {
@@ -452,9 +456,16 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		GROUP BY t.account_id ORDER BY SUM(t.amount) DESC,t.account_id LIMIT 1`, from, to).Scan(&b.SurplusAccount); err != nil && err != sql.ErrNoRows {
 		return b, err
 	}
-	// Every caller gets the holdings: the plan routes for the market swing, snapshotPlan for the unvested stock.
-	b.allocs, b.Unvested, err = a.planHoldings(ctx)
-	return b, err
+	// Every caller gets the holdings: the plan routes for the market swing and the taxable basis, snapshotPlan
+	// for the unvested stock.
+	b.allocs, b.Unvested, b.costs, err = a.planHoldings(ctx)
+	if err != nil {
+		return b, err
+	}
+	for i, ac := range b.Accounts {
+		b.Accounts[i].HasCost = b.costs[ac.ID].HasCost
+	}
+	return b, nil
 }
 
 func addSource(m map[string]*planSource, name string, amount int64, date string) {
@@ -466,26 +477,39 @@ func addSource(m map[string]*planSource, name string, amount int64, date string)
 	m[name].Last = max(m[name].Last, date)
 }
 
-// planHoldings reads every holding: the unvested stock pay, and each account's invested value by class, split
-// as on the Investments page, for the plan's market swing.
-func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, error) {
+// accountCosts is one account's synced holdings for the plan's taxable-basis tax. Cost sums the positions with
+// a known cost; Cash is the value of the cost-less cash and money market positions, which are all basis; Guess
+// is the value of the other cost-less positions, whose gains Monarch assumes to be 80% of their value. HasCost
+// is true when at least one position carried a cost; an account without one keeps the flat 80% assumption.
+type accountCosts struct {
+	Cost, Cash, Guess int64
+	HasCost           bool
+}
+
+// cashSplit is the split of cash and money market funds: all of it cash.
+var cashSplit = [5]int{0, 0, 0, 10000, 0}
+
+// planHoldings reads every holding: the unvested stock pay, each account's invested value by class, split as
+// on the Investments page, for the plan's market swing, and each account's cost of the positions with one.
+func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, map[string]accountCosts, error) {
 	classes, err := a.fundClasses(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	now := time.Now()
 	rows, err := a.db.QueryContext(ctx, `SELECT account_id,raw FROM holdings`)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer rows.Close()
 	allocs := map[string]allocation{}
+	costs := map[string]accountCosts{}
 	var unvested int64
 	for rows.Next() {
 		var id string
 		var raw []byte
 		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 		p, ok := parseHolding(raw)
 		if !ok {
@@ -495,11 +519,23 @@ func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, e
 			unvested += p.Value
 			continue
 		}
+		cl := classify(p, classes, now)
 		al := allocs[id]
-		al.add(p.Value, classify(p, classes, now))
+		al.add(p.Value, cl)
 		allocs[id] = al
+		c := costs[id]
+		switch {
+		case p.Cost != nil:
+			c.Cost += *p.Cost
+			c.HasCost = true
+		case cl != nil && cl.Split == cashSplit:
+			c.Cash += p.Value // a money market fund's whole value is basis
+		default:
+			c.Guess += p.Value // no cost and not cash: the 80%-of-gains assumption follows it
+		}
+		costs[id] = c
 	}
-	return allocs, unvested, rows.Err()
+	return allocs, unvested, costs, rows.Err()
 }
 
 // marketSwing is the yearly swing of the plan's market paths: stock (US and international) at 18%, bonds at
@@ -559,6 +595,9 @@ type planInputs struct {
 	Swing float64
 	// Returns multiplies each year's growth factor of the investment accounts (a market path); nil = steady.
 	Returns []float64
+	// Costs holds each taxable account's synced cost basis, for the tax on a withdrawal; an account left out
+	// keeps the 80% gain assumption.
+	Costs map[string]accountCosts
 }
 
 type planYear struct {
@@ -573,8 +612,9 @@ type planYear struct {
 	Assets        int64 `json:"assets"`    // at the end of the year
 }
 
-// Flat tax on a withdrawal by bucket, Monarch's defaults: taxable 15% on 80% of it being gains.
-var withdrawTax = map[string]float64{"cash": 0, "taxable": 0.12, "pretax": 0.20, "roth": 0}
+// Flat tax rate on a withdrawal by bucket, Monarch's defaults. A taxable withdrawal is taxed on its gain share
+// alone: the synced holdings' cost when there is one, else 80% of it being gains.
+var withdrawTax = map[string]float64{"cash": 0, "taxable": 0.15, "pretax": 0.20, "roth": 0}
 
 const earlyPenalty = 0.10
 
@@ -586,6 +626,8 @@ func project(in planInputs) (years []planYear, runOut int) {
 	real := func(g float64) float64 { return (1+g/100)/(1+in.Inflation/100) - 1 }
 	type pot struct {
 		bal, flow      float64
+		basis          float64 // a taxable account's cost basis; withdrawals take their share of it, growth leaves it
+		hasCost        bool    // the brokerage sent a cost for some holding: its basis is tracked, else the 80% assumption
 		rate, tax      float64
 		penaltyFreeAge float64
 		bucket         string
@@ -594,6 +636,15 @@ func project(in planInputs) (years []planYear, runOut int) {
 	surplus := pots[0]
 	for _, ac := range in.Accounts {
 		p := &pot{bal: float64(ac.Balance), rate: real(ac.Growth), tax: withdrawTax[ac.Bucket], penaltyFreeAge: ac.PenaltyFreeAge, bucket: ac.Bucket}
+		// A taxable account with synced holdings knows its cost basis; contributions and the surplus add to it and
+		// growth leaves it alone, so a withdrawal's gain share is what's above the basis. Cost-less cash and money
+		// market holdings are all basis; the other cost-less ones are assumed 80% gains, so 20% of them is basis too.
+		if ac.Bucket == "taxable" {
+			if c := in.Costs[ac.ID]; c.HasCost {
+				p.basis = float64(c.Cost) + float64(c.Cash) + 0.2*float64(c.Guess)
+				p.hasCost = true
+			}
+		}
 		pots = append(pots, p)
 		if ac.ID == in.SurplusAccount {
 			surplus = p
@@ -606,6 +657,24 @@ func project(in planInputs) (years []planYear, runOut int) {
 				order = append(order, p)
 			}
 		}
+	}
+	// gainShare is a pot's gain share on a withdrawal, which a taxable withdrawal is taxed on: the share of the
+	// pot above its basis when the account has one (nothing, at a loss), else Monarch's 80% assumption; cash,
+	// extra and Roth withdrawals are no gains, a pre-tax one's whole.
+	gainShare := func(p *pot) float64 {
+		if p.bal+p.flow <= 0 {
+			return 0
+		}
+		switch p.bucket {
+		case "taxable":
+			if p.hasCost {
+				return min(max(1-p.basis/(p.bal+p.flow), 0), 1)
+			}
+			return 0.8
+		case "pretax":
+			return 1
+		}
+		return 0
 	}
 	stockLeft := float64(in.Stock.Granted)
 	for y := in.StartYear; y-in.BirthYear <= in.EndAge; y++ {
@@ -665,16 +734,25 @@ func project(in planInputs) (years []planYear, runOut int) {
 		if working {
 			for i, ac := range in.Accounts {
 				c := share(ac.Contribution)
-				pots[i+1].flow += float64(c)
+				p := pots[i+1]
+				p.flow += float64(c)
+				if p.hasCost {
+					p.basis += float64(c)
+				}
 				py.Contributions += c
 			}
 		}
+		// What's left over goes to the surplus account, which for a taxable one is basis too.
 		if net := py.Income - py.Spending; net >= 0 {
 			surplus.flow += float64(net)
+			if surplus.hasCost {
+				surplus.basis += float64(net)
+			}
 		} else {
 			need := float64(-net)
 			for _, p := range order {
-				t := p.tax
+				// The gain share is taxed at the bucket's rate; the early-withdrawal penalty rides on the whole take.
+				t := p.tax * gainShare(p)
 				if (p.bucket == "pretax" || p.bucket == "roth") && float64(age) < p.penaltyFreeAge {
 					t += earlyPenalty
 				}
@@ -682,6 +760,8 @@ func project(in planInputs) (years []planYear, runOut int) {
 				if take <= 0 {
 					continue
 				}
+				// The withdrawal takes its share of the basis with it, in proportion to what's in the account.
+				p.basis = max(0, p.basis*(1-take/(p.bal+p.flow)))
 				tax := math.Round(take * t)
 				p.flow -= take
 				py.Withdrawn += int64(take)
@@ -858,6 +938,7 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 		Inflation: or(d.Inflation, planDefault.Inflation), ExtraGrowth: planDefault.ExtraGrowth,
 		Income: or(d.Income, incomeFromSources(d, b)), Spending: or(d.Spending, b.Spending),
 		MortgageMonthly: or(d.MortgageMonthly, 0), MortgageLastYear: or(d.MortgageLast, 0), Events: d.Events,
+		Costs: map[string]accountCosts{},
 	}
 	switch d.SurplusAccount {
 	case "":
@@ -889,6 +970,9 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 		}
 		in.Accounts = append(in.Accounts, projAccount{ID: ac.ID, Bucket: bucket, Balance: max(ac.Balance, 0), Growth: or(o.Growth, g),
 			Contribution: or(o.Contribution, ac.Contribution), PenaltyFreeAge: ac.PenaltyFreeAge})
+		if bucket == "taxable" {
+			in.Costs[ac.ID] = b.costs[ac.ID]
+		}
 	}
 	in.Swing = marketSwing(loc)
 	pct := planDefault.StockAfterTax
