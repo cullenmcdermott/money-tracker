@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -28,10 +29,47 @@ func applyRules(ctx context.Context, db interface {
 // still match to the cent, in opposite directions, between two of your accounts.
 const transferWindow = 5 * 24 * time.Hour
 
+// notATransferSide marks rows that are never a transfer side, even with a matching opposite amount within the
+// window in another account: a charge on a credit card account (a card payment is the inflow side, never the
+// charge), and inside investment (or other) accounts dividends, interest, buys and reinvestments — money earned
+// or moved within the account, not moved between own accounts. A SimpleFIN reinvested dividend arrives as the
+// same name, date and amount with opposite signs in the account; both halves count. Pay-ins stay eligible:
+// "CASH", "FUNDS RECEIVED", "JOURNAL ...", conversions, withdrawals, and payments into a card. tx, acct are
+// the SQL names of the transactions row and its joined accounts row.
+func notATransferSide(tx, acct string) string {
+	return fmt.Sprintf(`((%[2]s.type='credit' AND %[1]s.amount<0)
+		OR (%[2]s.type IN ('investment','other') AND (
+			%[1]s.name ~* 'dividend|interest|bank int\M|capital gain'
+			OR (%[1]s.amount<0 AND %[1]s.name !~* 'contribution|funds received|withdrawal|restricted stock|stock purchase plan|journal|conversion')
+			OR EXISTS (SELECT 1 FROM transactions o WHERE o.id<>%[1]s.id AND o.account_id=%[1]s.account_id
+				AND o.date=%[1]s.date AND o.name=%[1]s.name AND o.amount=-%[1]s.amount))))`, tx, acct)
+}
+
+// unpairRoutes serves undoing a wrong transfer match: DELETE clears transfer_id on both rows and sets
+// no_transfer, so matchTransfers never pairs them again.
+func (a *app) unpairRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("DELETE /api/transactions/{id}/transfer", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		result, err := a.db.ExecContext(r.Context(), `WITH target AS (SELECT transfer_id FROM transactions WHERE id=$1 AND transfer_id IS NOT NULL)
+			UPDATE transactions SET transfer_id=NULL,no_transfer=true WHERE id=$1 OR id=(SELECT transfer_id FROM target)`, id)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			jsonResponse(w, 404, map[string]string{"error": "transaction is not a matched transfer"})
+			return
+		}
+		jsonResponse(w, 200, map[string]any{"id": id, "transfer": false})
+	})
+}
+
 // matchTransfers pairs transactions that move money between own accounts and sets their transfer_id.
 func matchTransfers(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE transactions SET transfer_id=NULL
-		WHERE transfer_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM transactions o WHERE o.id=transactions.transfer_id)`); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE transactions t SET transfer_id=NULL
+		WHERE t.transfer_id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM transactions o WHERE o.id=t.transfer_id)
+			OR EXISTS (SELECT 1 FROM transactions p JOIN accounts pa ON pa.id=p.account_id
+				WHERE p.id IN (t.transfer_id,t.id) AND `+notATransferSide("p", "pa")+`))`); err != nil {
 		return err
 	}
 
@@ -42,8 +80,9 @@ func matchTransfers(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	// ponytail: scan all unmatched transactions; limit to recent dates if personal-scale history makes sync slow.
-	rows, err := tx.QueryContext(ctx, `SELECT id,account_id,date,amount FROM transactions
-		WHERE NOT pending AND transfer_id IS NULL ORDER BY date,id`)
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.account_id,t.date,t.amount FROM transactions t
+		JOIN accounts a ON a.id=t.account_id
+		WHERE NOT t.pending AND t.transfer_id IS NULL AND NOT t.no_transfer AND NOT `+notATransferSide("t", "a")+` ORDER BY t.date,t.id`)
 	if err != nil {
 		return err
 	}

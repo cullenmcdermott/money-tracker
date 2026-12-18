@@ -81,7 +81,7 @@ func refreshProperty(ctx context.Context, db execQuerier, accountID, parcel stri
 	if current.Valid && current.Int64 == cents {
 		return fmt.Sprintf("Home value unchanged: %s assessed value $%d.", fmt.Sprint(year), cents/100)
 	}
-	today := time.Now().UTC().Format("2006-01-02")
+	today := localDay(time.Now()).Format("2006-01-02") // the owner's local day, not UTC
 	if _, err := db.ExecContext(ctx, `UPDATE accounts SET current=$1 WHERE id=$2`, cents, accountID); err != nil {
 		return "Home value not refreshed: " + err.Error()
 	}

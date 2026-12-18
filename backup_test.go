@@ -151,6 +151,56 @@ func TestBackupRetention(t *testing.T) {
 			t.Fatalf("temp file left behind: %s", e.Name())
 		}
 	}
+	// Safety copies are pruned on their own: never counted against BACKUP_KEEP, newest 3 kept.
+	for _, n := range []string{"20260201T000001Z", "20260201T000002Z", "20260201T000003Z", "20260201T000004Z", "20260201T000005Z"} {
+		os.WriteFile(filepath.Join(dir, "money-"+n+"-pre-restore.tar.gz"), nil, 0600)
+	}
+	if _, err := runBackup(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	pres := []string{}
+	for _, n := range backupFiles(dir) {
+		if strings.Contains(n, "-pre-restore") {
+			pres = append(pres, n)
+		}
+	}
+	if len(pres) != 3 || pres[0] != "money-20260201T000005Z-pre-restore.tar.gz" || pres[2] != "money-20260201T000003Z-pre-restore.tar.gz" {
+		t.Fatalf("kept safety copies %v", pres)
+	}
+}
+
+// TestRestoreOldestAtLimit: with regular backups past BACKUP_KEEP, restoring the oldest one must not have pruning
+// delete the file being restored before restoreArchive opens it: the restore succeeds and the file survives.
+func TestRestoreOldestAtLimit(t *testing.T) {
+	db := backupTestDB(t)
+	t.Setenv("BACKUP_KEEP", "3")
+	dir := backupDir()
+	os.MkdirAll(dir, 0700)
+	seedBackup(t, db)
+	newest := makeBackup(t, db) // one regular backup, timestamped now
+	good, err := os.ReadFile(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"20260101T000004Z", "20260101T000003Z", "20260101T000002Z", "20260101T000001Z"} {
+		os.WriteFile(filepath.Join(dir, "money-"+n+".tar.gz"), nil, 0600)
+	}
+	oldest := "money-20200101T000001Z.tar.gz"
+	os.WriteFile(filepath.Join(dir, oldest), good, 0600) // an older copy of the same archive, the oldest backup
+	before := dumpRows(t, db)
+	safety, err := restoreLocked(context.Background(), db, filepath.Join(dir, oldest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, oldest)); err != nil {
+		t.Errorf("the file being restored was deleted during the restore: %v", err)
+	}
+	if !strings.HasSuffix(safety, "-pre-restore.tar.gz") {
+		t.Errorf("safety backup missing: %q", safety)
+	}
+	if got := dumpRows(t, db); !reflect.DeepEqual(before, got) {
+		t.Fatalf("restored rows differ:\nwant %v\ngot  %v", before, got)
+	}
 }
 
 func TestRestoreRefusesBadArchives(t *testing.T) {
@@ -176,9 +226,13 @@ func TestRestoreRefusesBadArchives(t *testing.T) {
 	goodBytes, _ := os.ReadFile(good)
 	corrupt := filepath.Join(dir, "corrupt.tar.gz")
 	os.WriteFile(corrupt, goodBytes[:len(goodBytes)/2], 0600) // truncated
+	badsum := filepath.Join(dir, "badsum.tar.gz")
+	badTail := append([]byte(nil), goodBytes...) // intact tar, corrupt gzip trailer (CRC32 field)
+	badTail[len(badTail)-5] ^= 0xff
+	os.WriteFile(badsum, badTail, 0600)
 	garbage := filepath.Join(dir, "garbage.tar.gz")
 	os.WriteFile(garbage, []byte("not an archive"), 0600)
-	for name, p := range map[string]string{"mismatch": mismatch, "corrupt": corrupt, "garbage": garbage} {
+	for name, p := range map[string]string{"mismatch": mismatch, "corrupt": corrupt, "badsum": badsum, "garbage": garbage} {
 		files := len(backupFiles(backupDir()))
 		if _, err := restoreLocked(context.Background(), db, p); !errors.Is(err, errInvalid) {
 			t.Errorf("%s: want errInvalid, got %v", name, err)

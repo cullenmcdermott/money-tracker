@@ -123,6 +123,45 @@ func TestAwayFromHome(t *testing.T) {
 	}
 }
 
+// TestHomeState covers the configured home from JEV_HOME_LOCATION, the guessed fallback and its minimum.
+func TestHomeState(t *testing.T) {
+	for loc, want := range map[string]string{
+		"Denver, Colorado":        "CO",
+		"denver, co":              "CO",
+		"Springfield, New Mexico": "NM",
+		"Elkins, West Virginia":   "WV",
+		"Boise":                   "",
+		"123 Main St Suite 4":     "",
+	} {
+		t.Setenv("JEV_HOME_LOCATION", loc)
+		if got := configuredHomeState(); got != want {
+			t.Errorf("configuredHomeState(%q) = %q, want %q", loc, got, want)
+		}
+	}
+	f := newAlertFixture() // weekly CO charges through summer
+	for _, x := range [][2]string{{"Denver, CO", "CO"}, {"Boise, Idaho", "ID"}, {"Elkins, West Virginia", "WV"}} {
+		t.Setenv("JEV_HOME_LOCATION", x[0])
+		if got := homeState(f.txs, f.today); got != x[1] {
+			t.Errorf("homeState with JEV_HOME_LOCATION=%q = %q, want %q", x[0], got, x[1])
+		}
+	}
+	t.Setenv("JEV_HOME_LOCATION", "Boise") // no state, so back to the guess
+	if got := homeState(f.txs, f.today); got != "CO" {
+		t.Errorf("guessed home = %q, want CO", got)
+	}
+	var few []alertTx
+	for i := range 4 {
+		few = append(few, alertTx{desc: fmt.Sprintf("SUMMIT HOTEL PARK CITY %d UT", i), date: f.today})
+	}
+	if got := homeState(few, f.today); got != "" {
+		t.Errorf("home from %d charges = %q, want unknown", len(few), got)
+	}
+	few = append(few, alertTx{desc: "FUEL STOP #9 PRICE UT", date: f.today})
+	if got := homeState(few, f.today); got != "UT" {
+		t.Errorf("home from %d charges = %q, want UT", len(few), got)
+	}
+}
+
 func TestSpendingPace(t *testing.T) {
 	d := func(s string) time.Time { v, _ := time.Parse(time.DateOnly, s); return v }
 	var txs []alertTx
@@ -142,20 +181,70 @@ func TestSpendingPace(t *testing.T) {
 	add("Dining", "2026-09-03", 25000)
 	add("Dining", "2026-09-09", 25000)
 	add("", "2026-09-09", 90000)
-	got := detectPace(txs, d("2026-09-12"))
+	got := detectPace(txs, nil, d("2026-09-12"))
 	if len(got) != 1 || got[0].key != "2026-09:Dining" || got[0].reasons[0] != "Spending so far is over 50% above the usual by this day of the month" {
 		t.Errorf("pace on the 12th = %+v", got)
 	}
-	if soFar, byNow, usual := paceStats(txs, "Dining", d("2026-09-12")); soFar != 50000 || byNow != 30000 || usual != 60000 {
+	if soFar, byNow, usual := paceStats(txs, nil, "Dining", d("2026-09-12")); soFar != 50000 || byNow != 30000 || usual != 60000 {
 		t.Errorf("paceStats = %d, %d, %d", soFar, byNow, usual)
 	}
-	if got := detectPace(txs, d("2026-09-04")); len(got) != 0 {
+	if got := detectPace(txs, nil, d("2026-09-04")); len(got) != 0 {
 		t.Errorf("pace on the 4th = %+v", got)
+	}
+	// A refund nets off the charges (its amount is negative), so the same spending with the big dinner
+	// returned is no longer overspending.
+	refund := alertTx{id: "r1", category: "Dining", date: d("2026-09-10"), amount: -20000}
+	if got := detectPace(txs, []alertTx{refund}, d("2026-09-12")); len(got) != 0 {
+		t.Errorf("pace with a refund = %+v", got)
 	}
 	// More spending later in the month keeps the same key, so a dismissed alert stays dismissed.
 	add("Dining", "2026-09-18", 40000)
-	if got := detectPace(txs, d("2026-09-20")); len(got) != 1 || got[0].key != "2026-09:Dining" {
+	if got := detectPace(txs, nil, d("2026-09-20")); len(got) != 1 || got[0].key != "2026-09:Dining" {
 		t.Errorf("pace on the 20th = %+v", got)
+	}
+}
+
+// A stored pace alert closes from the list once its month has passed or the recomputed figures are back under
+// the rule, while one still over stays open with its reason worded from the recomputed figures. The stored
+// rows are left alone, so dismissing one still keeps it dismissed.
+func TestPaceAlertsClose(t *testing.T) {
+	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
+	a.jev = nil
+	add := func(id, date, cat string, cents int64) {
+		t.Helper()
+		if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES($1,'a',$2,$3,'BISTRO',$4)`, id, date, -cents, cat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{"2026-06", "2026-07", "2026-08"} {
+		add("d"+m, m+"-10", "Dining", 60000)
+		add("l"+m, m+"-10", "Lodging", 60000)
+	}
+	add("d9", "2026-09-05", "Dining", 100000) // still over: two thirds above the usual by now
+	add("l9", "2026-09-05", "Lodging", 30000) // back under the rule
+	stale := `["Spending so far is 25–50% above the usual by this day of the month"]`
+	for _, key := range []string{"2026-08:Dining", "2026-09:Dining", "2026-09:Lodging"} {
+		if _, err := a.db.Exec(`INSERT INTO alerts(kind,key,reasons) VALUES('pace',$1,$2)`, key, stale); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := a.openAlerts(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("open alerts = %+v", all)
+	}
+	v := all[0]
+	if v.Kind != "pace" || v.Category != "Dining" || v.Month != "2026-09" || v.SoFar != 100000 || v.UsualByNow != 60000 || v.Usual != 60000 {
+		t.Errorf("pace = %+v", v)
+	}
+	if v.Reasons[0] != "Spending so far is over 50% above the usual by this day of the month" {
+		t.Errorf("reason rebuilt from the recomputed figures = %q", v.Reasons[0])
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts`).Scan(&n); err != nil || n != 3 {
+		t.Errorf("stored alerts after closing = %d %v", n, err)
 	}
 }
 
@@ -351,10 +440,90 @@ func TestJevTriage(t *testing.T) {
 	}
 }
 
+// One charge can raise several alerts (new merchant and card testing); they merge into one entry holding every
+// reason and the most serious Jev verdict, and marking it fine dismisses them all.
+func TestAlertsMergedPerCharge(t *testing.T) {
+	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
+	a.jev = nil
+	a.addCharge(t, "card tester", "2026-09-13", "ZZ TEST", 300)
+	a.addCharge(t, "sofa", "2026-09-15", "FURNITURE CO", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	var stored int
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE transaction_id='sofa'`).Scan(&stored); err != nil || stored != 2 {
+		t.Fatalf("stored alerts for the charge = %d %v", stored, err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='unusual',jev_confidence=0.25 WHERE kind='new_merchant'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='suspicious',jev_confidence=0.5 WHERE kind='card_testing'`); err != nil {
+		t.Fatal(err)
+	}
+	all, err := a.openAlerts(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Tx == nil || all[0].Tx.ID != "sofa" {
+		t.Fatalf("merged alerts = %+v", all)
+	}
+	v := all[0]
+	if len(v.Reasons) != 2 || v.Jev != "suspicious" || v.JevConfidence != 0.5 || v.Related == nil || v.Related.ID != "card tester" {
+		t.Errorf("merged entry = %+v", v)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), map[string]any{}, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 0 {
+		t.Errorf("alerts still open after dismissing = %d %v", stored, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 0 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+	// Undo reopens every alert on the charge, not just the one asked about.
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", v.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 2 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	// Dismissing a group holding an away alert records the merchant's described place as its base, and undo
+	// forgets it again.
+	a.addCharge(t, "beach shop", "2026-09-14", "BEACH SHOP MIAMI FL", 34000)
+	if err := a.detectAlerts(context.Background(), today); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 2 {
+		t.Fatalf("open after the beach charge = %+v", all)
+	}
+	var beach alertView
+	for _, w := range all {
+		if w.Tx != nil && w.Tx.ID == "beach shop" {
+			beach = w
+		}
+	}
+	if beach.Tx == nil || len(beach.Reasons) != 3 {
+		t.Fatalf("beach shop entry = %+v", beach)
+	}
+	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), map[string]any{}, 200, nil)
+	var base bool
+	if err := a.db.QueryRow(`SELECT base FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&base); err != nil || !base {
+		t.Errorf("location after dismissing the group = %v %v", base, err)
+	}
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != 1 {
+		t.Errorf("open after dismissing = %+v", all)
+	}
+	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", beach.ID), nil, 200, nil)
+	if err := a.db.QueryRow(`SELECT count(*) FROM alerts WHERE dismissed_at IS NULL`).Scan(&stored); err != nil || stored != 5 {
+		t.Errorf("open alerts after undo = %d %v", stored, err)
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT count(*) FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("locations after undo = %d %v", n, err)
+	}
+}
+
 func TestAlertsAPI(t *testing.T) {
 	a, _, today := jevAlertApp(t, func(string, string) (string, float64) { return "", 0 })
 	a.jev = nil
 	a.addCharge(t, "sofa", "2026-09-15", "FURNITURE CO", 34000)
+	a.addCharge(t, "lamp", "2026-09-16", "LAMP STORE", 45000)
 	a.addCharge(t, "shop", "2026-09-10", "BEACH SHOP MIAMI FL", 3000)
 	for _, m := range []string{"2026-06", "2026-07", "2026-08"} {
 		if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES($1,'a',$2,-60000,'BISTRO','Dining')`, "d"+m, m+"-10"); err != nil {
@@ -367,7 +536,10 @@ func TestAlertsAPI(t *testing.T) {
 	if err := a.detectAlerts(context.Background(), today); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='normal',jev_confidence=0.9 WHERE kind='new_merchant'`); err != nil {
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='suspicious',jev_confidence=0.9 WHERE transaction_id='sofa'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE alerts SET jev_choice='normal',jev_confidence=0.9 WHERE transaction_id='lamp'`); err != nil {
 		t.Fatal(err)
 	}
 	all, err := a.openAlerts(context.Background(), today)
@@ -376,22 +548,48 @@ func TestAlertsAPI(t *testing.T) {
 	}
 	by := map[string]alertView{}
 	for _, v := range all {
-		by[v.Kind] = v
+		if v.Tx != nil {
+			by[v.Tx.ID] = v
+		} else {
+			by[v.Kind] = v
+		}
 	}
-	if v := by["new_merchant"]; !v.Checked || v.Tx == nil || v.Tx.Amount != 34000 || v.Tx.Account != "Secret Card Name" || v.Tx.Date != "2026-09-15" {
-		t.Errorf("new merchant = %+v", v)
+	if v := by["sofa"]; v.Jev != "suspicious" || v.Tx == nil || v.Tx.Amount != 34000 || v.Tx.Account != "Secret Card Name" || v.Tx.Date != "2026-09-15" {
+		t.Errorf("suspicious charge = %+v", v)
+	}
+	// The confident "normal" verdict is newer than the suspicious one, yet listed after it, and nothing is hidden.
+	if v := by["lamp"]; v.Jev != "normal" || v.Tx == nil || v.Tx.Amount != 45000 {
+		t.Errorf("normal charge = %+v", v)
+	}
+	var sofaAt, lampAt = -1, -1
+	for i, v := range all {
+		if v.Tx != nil && v.Tx.ID == "sofa" {
+			sofaAt = i
+		}
+		if v.Tx != nil && v.Tx.ID == "lamp" {
+			lampAt = i
+		}
+	}
+	if sofaAt < 0 || lampAt <= sofaAt {
+		t.Errorf("a normal verdict listed after a suspicious one: sofa at %d, lamp at %d, all = %+v", sofaAt, lampAt, all)
 	}
 	if v := by["pace"]; v.Category != "Dining" || v.Month != "2026-09" || v.SoFar != 100000 || v.UsualByNow != 60000 || v.Usual != 60000 {
 		t.Errorf("pace = %+v", v)
 	}
-	away := by["away"]
-	if away.Tx == nil || away.Tx.ID != "shop" || away.Checked {
+	away := by["shop"]
+	if away.Tx == nil || away.Tx.ID != "shop" {
 		t.Fatalf("away = %+v, all = %+v", away, all)
 	}
 
 	// Both routes through the app; marking the away alert fine remembers the merchant's place as its base.
 	var list []alertView
+	before := len(all) // the GET route judges against the real clock, so the counts below use this snapshot
 	a.call(t, "GET", "/api/alerts", nil, 200, &list)
+	raw := httptest.NewRecorder()
+	a.routes().ServeHTTP(raw, httptest.NewRequest("GET", "/api/alerts", nil))
+	if strings.Contains(raw.Body.String(), `"checked"`) || !strings.Contains(raw.Body.String(), `"jev":"normal"`) {
+		t.Errorf("alerts response = %s", raw.Body.String())
+	}
 	a.call(t, "POST", fmt.Sprintf("/api/alerts/%d/dismiss", away.ID), map[string]any{}, 200, nil)
 	a.call(t, "POST", "/api/alerts/999999/dismiss", map[string]any{}, 404, nil)
 	var base bool
@@ -399,12 +597,12 @@ func TestAlertsAPI(t *testing.T) {
 	if err := a.db.QueryRow(`SELECT base,source FROM merchant_locations WHERE merchant_key='beach shop'`).Scan(&base, &source); err != nil || !base || source != "owner" {
 		t.Errorf("location after dismissing = %v %q %v", base, source, err)
 	}
-	if all, _ = a.openAlerts(context.Background(), today); len(all) != len(list)-1 {
-		t.Errorf("open after dismissing = %d, before %d", len(all), len(list))
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != before-1 {
+		t.Errorf("open after dismissing = %d, before %d", len(all), before)
 	}
 	// Undo reopens it and forgets the base, so a later lone charge there is flagged again.
 	a.call(t, "DELETE", fmt.Sprintf("/api/alerts/%d/dismiss", away.ID), nil, 200, nil)
-	if all, _ = a.openAlerts(context.Background(), today); len(all) != len(list) {
+	if all, _ = a.openAlerts(context.Background(), today); len(all) != before {
 		t.Errorf("open after undo = %d, want %d", len(all), len(list))
 	}
 	var n int

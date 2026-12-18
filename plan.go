@@ -41,6 +41,9 @@ type planAccount struct {
 	Unclear  int64 `json:"unclear"`
 	Internal int64 `json:"internal"`
 	Interest int64 `json:"interest"`
+	// HasCost is true when at least one synced holding carries a cost: a taxable withdrawal from the account is
+	// taxed on the share above that basis, not the 80% assumption.
+	HasCost bool `json:"has_cost"`
 }
 
 // planBaseline is what the data says, before the owner changes anything. Amounts in cents.
@@ -56,9 +59,11 @@ type planBaseline struct {
 	SurplusAccount string `json:"surplus_account"`
 	// The largest sources behind Income, a year each, so the owner can leave out pay that has stopped or money
 	// that came from their own accounts.
-	IncomeSources []planSource     `json:"income_sources"`
-	UnclearSales  []planEquitySale `json:"unclear_sales"` // stock sales tied to neither an RSU vest nor an ESPP purchase
-	Accounts      []planAccount    `json:"accounts"`
+	IncomeSources []planSource            `json:"income_sources"`
+	UnclearSales  []planEquitySale        `json:"unclear_sales"` // stock sales tied to neither an RSU vest nor an ESPP purchase
+	Accounts      []planAccount           `json:"accounts"`
+	allocs        map[string]allocation   // each account's holdings by class, for the plan's market swing
+	costs         map[string]accountCosts // each account's synced holdings, for the tax on a withdrawal
 }
 
 type planSource struct {
@@ -308,7 +313,7 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 			return b, err
 		}
 		b.Paired = yearly(moved)
-		rows, err := a.db.QueryContext(ctx, `SELECT id,account_id,amount,date::text,COALESCE(NULLIF(merchant,''),name),name FROM cashflow WHERE date>=$1 AND date<$2`, from, to)
+		rows, err := a.db.QueryContext(ctx, `SELECT id,account_id,amount,date::text,COALESCE(NULLIF(merchant,''),name),name,refund FROM cashflow WHERE date>=$1 AND date<$2`, from, to)
 		if err != nil {
 			return b, err
 		}
@@ -316,13 +321,14 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		for rows.Next() {
 			var id, acct, date, name, raw string
 			var amount int64
-			if err := rows.Scan(&id, &acct, &amount, &date, &name, &raw); err != nil {
+			var refund bool
+			if err := rows.Scan(&id, &acct, &amount, &date, &name, &raw, &refund); err != nil {
 				rows.Close()
 				return b, err
 			}
 			switch {
 			case paired[id]:
-			case amount < 0:
+			case amount < 0 || refund: // a refund is money out coming back in: it lowers spending, and is not income
 				out -= amount
 			case interestName.MatchString(name) || interestName.MatchString(raw): // "Interest Paid" from a merchant named for the bank
 				if interest[acct] == nil {
@@ -450,8 +456,16 @@ func (a *app) planBaseline(ctx context.Context, today time.Time) (planBaseline, 
 		GROUP BY t.account_id ORDER BY SUM(t.amount) DESC,t.account_id LIMIT 1`, from, to).Scan(&b.SurplusAccount); err != nil && err != sql.ErrNoRows {
 		return b, err
 	}
-	b.Unvested, err = a.unvestedTotal(ctx)
-	return b, err
+	// Every caller gets the holdings: the plan routes for the market swing and the taxable basis, snapshotPlan
+	// for the unvested stock.
+	b.allocs, b.Unvested, b.costs, err = a.planHoldings(ctx)
+	if err != nil {
+		return b, err
+	}
+	for i, ac := range b.Accounts {
+		b.Accounts[i].HasCost = b.costs[ac.ID].HasCost
+	}
+	return b, nil
 }
 
 func addSource(m map[string]*planSource, name string, amount int64, date string) {
@@ -463,23 +477,77 @@ func addSource(m map[string]*planSource, name string, amount int64, date string)
 	m[name].Last = max(m[name].Last, date)
 }
 
-func (a *app) unvestedTotal(ctx context.Context) (int64, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT raw FROM holdings`)
+// accountCosts is one account's synced holdings for the plan's taxable-basis tax. Cost sums the positions with
+// a known cost; Cash is the value of the cost-less cash and money market positions, which are all basis; Guess
+// is the value of the other cost-less positions, whose gains Monarch assumes to be 80% of their value. HasCost
+// is true when at least one position carried a cost; an account without one keeps the flat 80% assumption.
+type accountCosts struct {
+	Cost, Cash, Guess int64
+	HasCost           bool
+}
+
+// cashSplit is the split of cash and money market funds: all of it cash.
+var cashSplit = [5]int{0, 0, 0, 10000, 0}
+
+// planHoldings reads every holding: the unvested stock pay, each account's invested value by class, split as
+// on the Investments page, for the plan's market swing, and each account's cost of the positions with one.
+func (a *app) planHoldings(ctx context.Context) (map[string]allocation, int64, map[string]accountCosts, error) {
+	classes, err := a.fundClasses(ctx)
 	if err != nil {
-		return 0, err
+		return nil, 0, nil, err
+	}
+	now := time.Now()
+	rows, err := a.db.QueryContext(ctx, `SELECT account_id,raw FROM holdings`)
+	if err != nil {
+		return nil, 0, nil, err
 	}
 	defer rows.Close()
-	var total int64
+	allocs := map[string]allocation{}
+	costs := map[string]accountCosts{}
+	var unvested int64
 	for rows.Next() {
+		var id string
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return 0, err
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, 0, nil, err
 		}
-		if p, ok := parseHolding(raw); ok && p.Unvested {
-			total += p.Value
+		p, ok := parseHolding(raw)
+		if !ok {
+			continue
 		}
+		if p.Unvested {
+			unvested += p.Value
+			continue
+		}
+		cl := classify(p, classes, now)
+		al := allocs[id]
+		al.add(p.Value, cl)
+		allocs[id] = al
+		c := costs[id]
+		switch {
+		case p.Cost != nil:
+			c.Cost += *p.Cost
+			c.HasCost = true
+		case cl != nil && cl.Split == cashSplit:
+			c.Cash += p.Value // a money market fund's whole value is basis
+		default:
+			c.Guess += p.Value // no cost and not cash: the 80%-of-gains assumption follows it
+		}
+		costs[id] = c
 	}
-	return total, rows.Err()
+	return allocs, unvested, costs, rows.Err()
+}
+
+// marketSwing is the yearly swing of the plan's market paths: stock (US and international) at 18%, bonds at
+// 6% and cash at 0, weighted by value; unclassified and "other" holdings count as stock. Weighting the classes
+// in proportion to value assumes stock and bonds move together, which makes a mixed portfolio's swing come out
+// higher than it really is — the cautious direction. An all-cash plan has no swing.
+func marketSwing(al allocation) float64 {
+	total := float64(al.USStock + al.IntlStock + al.Bonds + al.Cash + al.Other + al.Unclassified)
+	if total == 0 {
+		return 0
+	}
+	return (0.18*float64(al.USStock+al.IntlStock+al.Other+al.Unclassified) + 0.06*float64(al.Bonds)) / total
 }
 
 // planEvent is a life event. One-time: expense or income in Year. Yearly changes: spending or earning, by
@@ -494,11 +562,14 @@ type planEvent struct {
 
 // projAccount is one included account as the projection sees it.
 type projAccount struct {
-	ID             string
-	Bucket         string
-	Balance        int64
-	Growth         float64 // nominal %
-	Contribution   int64   // a year, until retirement
+	ID           string
+	Bucket       string
+	Balance      int64
+	Growth       float64 // nominal %
+	Contribution int64   // a year, until retirement
+	// FromData is the account's own contribution from the data, a year: a what-if above it is new money on top
+	// of the surplus and comes out of it, so the same pay isn't saved twice.
+	FromData       int64
 	PenaltyFreeAge float64
 }
 
@@ -523,8 +594,13 @@ type planInputs struct {
 	Events                                                           []planEvent
 	Stock                                                            planStockIn
 	SS                                                               planSS
+	// Swing is the yearly market swing the market paths use, worked out from the included accounts' holdings.
+	Swing float64
 	// Returns multiplies each year's growth factor of the investment accounts (a market path); nil = steady.
 	Returns []float64
+	// Costs holds each taxable account's synced cost basis, for the tax on a withdrawal; an account left out
+	// keeps the 80% gain assumption.
+	Costs map[string]accountCosts
 }
 
 type planYear struct {
@@ -539,19 +615,23 @@ type planYear struct {
 	Assets        int64 `json:"assets"`    // at the end of the year
 }
 
-// Flat tax on a withdrawal by bucket, Monarch's defaults: taxable 15% on 80% of it being gains.
-var withdrawTax = map[string]float64{"cash": 0, "taxable": 0.12, "pretax": 0.20, "roth": 0}
+// Flat tax rate on a withdrawal by bucket, Monarch's defaults. A taxable withdrawal is taxed on its gain share
+// alone: the synced holdings' cost when there is one, else 80% of it being gains.
+var withdrawTax = map[string]float64{"cash": 0, "taxable": 0.15, "pretax": 0.20, "roth": 0}
 
 const earlyPenalty = 0.10
 
 // project runs the plan year by year in today's dollars (every rate made real by inflation). Each year:
 // income and events, then contributions, then the surplus saved or the shortfall withdrawn (extra savings,
 // cash, taxable, pre-tax, Roth, grossed up for tax and the early penalty), then growth on the starting
-// balance plus half the year's flow. runOut is the first age with a shortfall, 0 if none.
+// balance plus half the year's flow. runOut is the age the money doesn't recover from, from which every year
+// to the end is short or assets stay at 0, 0 if none; a gap the plan recovers from is not a run-out.
 func project(in planInputs) (years []planYear, runOut int) {
 	real := func(g float64) float64 { return (1+g/100)/(1+in.Inflation/100) - 1 }
 	type pot struct {
 		bal, flow      float64
+		basis          float64 // a taxable account's cost basis; withdrawals take their share of it, growth leaves it
+		hasCost        bool    // the brokerage sent a cost for some holding: its basis is tracked, else the 80% assumption
 		rate, tax      float64
 		penaltyFreeAge float64
 		bucket         string
@@ -560,6 +640,15 @@ func project(in planInputs) (years []planYear, runOut int) {
 	surplus := pots[0]
 	for _, ac := range in.Accounts {
 		p := &pot{bal: float64(ac.Balance), rate: real(ac.Growth), tax: withdrawTax[ac.Bucket], penaltyFreeAge: ac.PenaltyFreeAge, bucket: ac.Bucket}
+		// A taxable account with synced holdings knows its cost basis; contributions and the surplus add to it and
+		// growth leaves it alone, so a withdrawal's gain share is what's above the basis. Cost-less cash and money
+		// market holdings are all basis; the other cost-less ones are assumed 80% gains, so 20% of them is basis too.
+		if ac.Bucket == "taxable" {
+			if c := in.Costs[ac.ID]; c.HasCost {
+				p.basis = float64(c.Cost) + float64(c.Cash) + 0.2*float64(c.Guess)
+				p.hasCost = true
+			}
+		}
 		pots = append(pots, p)
 		if ac.ID == in.SurplusAccount {
 			surplus = p
@@ -572,6 +661,24 @@ func project(in planInputs) (years []planYear, runOut int) {
 				order = append(order, p)
 			}
 		}
+	}
+	// gainShare is a pot's gain share on a withdrawal, which a taxable withdrawal is taxed on: the share of the
+	// pot above its basis when the account has one (nothing, at a loss), else Monarch's 80% assumption; cash,
+	// extra and Roth withdrawals are no gains, a pre-tax one's whole.
+	gainShare := func(p *pot) float64 {
+		if p.bal+p.flow <= 0 {
+			return 0
+		}
+		switch p.bucket {
+		case "taxable":
+			if p.hasCost {
+				return min(max(1-p.basis/(p.bal+p.flow), 0), 1)
+			}
+			return 0.8
+		case "pretax":
+			return 1
+		}
+		return 0
 	}
 	stockLeft := float64(in.Stock.Granted)
 	for y := in.StartYear; y-in.BirthYear <= in.EndAge; y++ {
@@ -628,19 +735,32 @@ func project(in planInputs) (years []planYear, runOut int) {
 		for _, p := range pots {
 			p.flow = 0
 		}
+		// A what-if contribution above the account's own data figure is new money on top of the surplus: it
+		// comes out of the year's surplus, so the same pay isn't saved twice.
+		extra := int64(0)
 		if working {
 			for i, ac := range in.Accounts {
 				c := share(ac.Contribution)
-				pots[i+1].flow += float64(c)
+				p := pots[i+1]
+				p.flow += float64(c)
+				if p.hasCost {
+					p.basis += float64(c)
+				}
 				py.Contributions += c
+				extra += max(0, c-share(ac.FromData))
 			}
 		}
-		if net := py.Income - py.Spending; net >= 0 {
+		// What's left over goes to the surplus account, which for a taxable one is basis too.
+		if net := py.Income - py.Spending - extra; net >= 0 {
 			surplus.flow += float64(net)
+			if surplus.hasCost {
+				surplus.basis += float64(net)
+			}
 		} else {
 			need := float64(-net)
 			for _, p := range order {
-				t := p.tax
+				// The gain share is taxed at the bucket's rate; the early-withdrawal penalty rides on the whole take.
+				t := p.tax * gainShare(p)
 				if (p.bucket == "pretax" || p.bucket == "roth") && float64(age) < p.penaltyFreeAge {
 					t += earlyPenalty
 				}
@@ -648,6 +768,8 @@ func project(in planInputs) (years []planYear, runOut int) {
 				if take <= 0 {
 					continue
 				}
+				// The withdrawal takes its share of the basis with it, in proportion to what's in the account.
+				p.basis = max(0, p.basis*(1-take/(p.bal+p.flow)))
 				tax := math.Round(take * t)
 				p.flow -= take
 				py.Withdrawn += int64(take)
@@ -667,37 +789,44 @@ func project(in planInputs) (years []planYear, runOut int) {
 			p.bal = max(0, p.bal+p.flow+math.Round(rate*part*(p.bal+p.flow/2)))
 			py.Assets += int64(p.bal)
 		}
-		if py.Shortfall > 0 && runOut == 0 {
-			runOut = age
-		}
 		years = append(years, py)
+	}
+	// runOut is the first age the money doesn't recover from: from there on every year is short or assets stay
+	// at 0. A single short year the plan recovers from is a temporary gap, not a run-out.
+	for i := len(years) - 1; i >= 0 && (years[i].Shortfall > 0 || years[i].Assets == 0); i-- {
+		runOut = years[i].Age
 	}
 	return years, runOut
 }
 
-// marketRuns replays the plan over 500 market paths: the share that lasts to the end, and the assets each year in
-// the path one in ten does worse than.
-// ponytail: one 12% yearly swing (a mostly-stock mix) moves every investment account together, lognormal around
-// its own growth so the middle path is the steady one; set it from the allocation if a bond-heavy owner needs it.
+// marketRuns replays the plan over 5,000 market paths: the share that lasts to the end, and the assets each
+// year in the path one in ten does worse than. One swing from the plan's holdings (marketSwing) moves every
+// investment account together, lognormal around its own growth so the middle path is the steady one. Each path
+// has its own fixed seed from its index, so the same inputs give the same result every time and a what-if moves
+// only by what the owner changed. The buffers are reused across paths to keep the run under 300 ms.
 func marketRuns(in planInputs) (chance float64, low []int64) {
-	const runs, swing = 500, 0.12
-	rng := rand.New(rand.NewPCG(1, 2)) // the same paths every time, so a what-if moves only by what changed
-	var assets [][]int64
+	const runs = 5000
+	years := in.EndAge - (in.StartYear - in.BirthYear) + 1
+	returns := make([]float64, years)
+	assets := make([][]int64, max(years, 0))
+	for i := range assets {
+		assets[i] = make([]int64, 0, runs)
+	}
+	var src rand.PCG
+	rng := rand.New(&src)
 	lasted := 0
-	for range runs {
-		in.Returns = make([]float64, in.EndAge-(in.StartYear-in.BirthYear)+1)
-		for i := range in.Returns {
-			in.Returns[i] = math.Exp(swing * rng.NormFloat64())
+	for i := range runs {
+		src.Seed(uint64(i), uint64(i)+1)
+		for j := range returns {
+			returns[j] = math.Exp(in.Swing * rng.NormFloat64())
 		}
-		years, runOut := project(in)
+		in.Returns = returns
+		py, runOut := project(in)
 		if runOut == 0 {
 			lasted++
 		}
-		if assets == nil {
-			assets = make([][]int64, len(years))
-		}
-		for i, y := range years {
-			assets[i] = append(assets[i], y.Assets)
+		for j := range py {
+			assets[j] = append(assets[j], py[j].Assets)
 		}
 	}
 	for _, a := range assets {
@@ -811,6 +940,7 @@ func incomeFromSources(d planDoc, b planBaseline) int64 {
 
 func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 	jan1 := time.Date(today.Year(), 1, 1, 0, 0, 0, 0, today.Location())
+	var loc allocation
 	in := planInputs{
 		BirthYear: d.BirthYear, StartYear: today.Year(), Elapsed: float64(today.YearDay()-1) / float64(jan1.AddDate(1, 0, 0).Sub(jan1).Hours()/24),
 		RetireAge: or(d.RetireAge, planDefault.RetireAge), EndAge: or(d.EndAge, planDefault.EndAge), SSAge: or(d.SSAge, planDefault.SSAge), RetireSpendPct: or(d.RetireSpendPct, planDefault.RetireSpendPct),
@@ -818,6 +948,7 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 		Inflation: or(d.Inflation, planDefault.Inflation), ExtraGrowth: planDefault.ExtraGrowth,
 		Income: or(d.Income, incomeFromSources(d, b)), Spending: or(d.Spending, b.Spending),
 		MortgageMonthly: or(d.MortgageMonthly, 0), MortgageLastYear: or(d.MortgageLast, 0), Events: d.Events,
+		Costs: map[string]accountCosts{},
 	}
 	switch d.SurplusAccount {
 	case "":
@@ -835,10 +966,25 @@ func resolvePlan(d planDoc, b planBaseline, today time.Time) planInputs {
 		bucket, g := or(o.Bucket, ac.Bucket), ac.Growth
 		if ac.Type == "investment" {
 			g = growth
+			// Only investment accounts swing: cash accounts (a bank savings is a depository, in by default)
+			// have no holdings and stay out of the market paths, so they don't weigh in.
+			h := b.allocs[ac.ID]
+			loc.USStock += h.USStock
+			loc.IntlStock += h.IntlStock
+			loc.Bonds += h.Bonds
+			loc.Cash += h.Cash
+			loc.Other += h.Other
+			// The part of the balance the holdings don't cover — a brokerage that sends no holdings — counts as
+			// stock, like unclassified holdings.
+			loc.Unclassified += h.Unclassified + max(max(ac.Balance, 0)-(h.USStock+h.IntlStock+h.Bonds+h.Cash+h.Other+h.Unclassified), 0)
 		}
 		in.Accounts = append(in.Accounts, projAccount{ID: ac.ID, Bucket: bucket, Balance: max(ac.Balance, 0), Growth: or(o.Growth, g),
-			Contribution: or(o.Contribution, ac.Contribution), PenaltyFreeAge: ac.PenaltyFreeAge})
+			Contribution: or(o.Contribution, ac.Contribution), FromData: ac.Contribution, PenaltyFreeAge: ac.PenaltyFreeAge})
+		if bucket == "taxable" {
+			in.Costs[ac.ID] = b.costs[ac.ID]
+		}
 	}
+	in.Swing = marketSwing(loc)
 	pct := planDefault.StockAfterTax
 	in.Stock = planStockIn{Yearly: or(d.StockYearly, b.Stock), Until: cmp.Or(d.StockUntil, "granted"), AfterTaxPct: pct, Granted: int64(math.Round(float64(b.Unvested) * pct / 100))}
 	ss := planSS{AtFRA: or(d.SSMonthly, planDefault.SSMonthly), YearsWorked: min(max(in.RetireAge-22, 0), 35), Factor: ssFactor(in.SSAge), Source: "default"} // 22: assumed start of full-time work
@@ -945,7 +1091,8 @@ type planProjection struct {
 	Years   []planYear  `json:"years"`
 	RunOut  int         `json:"run_out"` // age, 0 = lasts to the end of the plan
 	Chance  float64     `json:"chance"`  // share of market paths that last to the end
-	Low     []int64     `json:"low"`     // assets each year in a poor market (1 in 10 paths do worse)
+	Swing   float64     `json:"swing"`   // the yearly market swing the paths use, from the included accounts' holdings
+	Low     []int64     `json:"low"`     // assets each year in a poor market: 1 in 10 markets end up below this each year
 	Income  int64       `json:"income_from_data"`
 	Stock   planStockIn `json:"stock"`
 	SS      planSS      `json:"ss"`
@@ -956,30 +1103,39 @@ func runPlan(d planDoc, b planBaseline, today time.Time) planProjection {
 	in := resolvePlan(d, b, today)
 	years, runOut := project(in)
 	chance, low := marketRuns(in)
-	return planProjection{years, runOut, chance, low, incomeFromSources(d, b), in.Stock, in.SS, in.Elapsed}
+	return planProjection{years, runOut, chance, in.Swing, low, incomeFromSources(d, b), in.Stock, in.SS, in.Elapsed}
+}
+
+// savedPlan returns the owner's saved plan document; ok is false when no plan is saved.
+func (a *app) savedPlan(ctx context.Context) (planDoc, bool, error) {
+	var raw []byte
+	err := a.db.QueryRowContext(ctx, `SELECT doc FROM plan WHERE id=1`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return planDoc{}, false, nil
+	}
+	if err != nil {
+		return planDoc{}, false, err
+	}
+	var d planDoc
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return planDoc{}, false, err
+	}
+	return d, true, nil
 }
 
 func (a *app) planRoutes(mux *http.ServeMux) {
 	view := func(w http.ResponseWriter, r *http.Request) {
-		today := time.Now()
+		today := a.clock()
 		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
 			return
 		}
 		out := map[string]any{"doc": nil, "baseline": b, "defaults": planDefault, "projection": nil, "data_projection": nil}
-		var raw []byte
-		switch err := a.db.QueryRowContext(r.Context(), `SELECT doc FROM plan WHERE id=1`).Scan(&raw); {
-		case err == sql.ErrNoRows:
-		case err != nil:
+		if d, ok, err := a.savedPlan(r.Context()); err != nil {
 			apiError(w, err)
 			return
-		default:
-			var d planDoc
-			if err := json.Unmarshal(raw, &d); err != nil {
-				apiError(w, err)
-				return
-			}
+		} else if ok {
 			out["doc"], out["projection"], out["data_projection"] = d, runPlan(d, b, today), runPlan(d.dataOnly(), b, today)
 		}
 		jsonResponse(w, 200, out)
@@ -989,7 +1145,7 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 		if !decode(w, r, &d) {
 			return d, false
 		}
-		if err := d.validate(time.Now().Year()); err != nil {
+		if err := d.validate(a.clock().Year()); err != nil {
 			jsonResponse(w, 400, map[string]string{"error": err.Error()})
 			return d, false
 		}
@@ -1014,7 +1170,7 @@ func (a *app) planRoutes(mux *http.ServeMux) {
 		if !ok {
 			return
 		}
-		today := time.Now()
+		today := a.clock()
 		b, err := a.planBaseline(r.Context(), today)
 		if err != nil {
 			apiError(w, err)
@@ -1075,16 +1231,35 @@ func (g goalInput) validate() error {
 
 // planSpending is the monthly spending the plan uses: the owner's figure if they set one, else the data's.
 func (a *app) planSpending(ctx context.Context, b planBaseline) (int64, error) {
-	var raw []byte
-	err := a.db.QueryRowContext(ctx, `SELECT doc FROM plan WHERE id=1`).Scan(&raw)
-	if err == sql.ErrNoRows {
-		return b.Spending, nil
+	d, ok, err := a.savedPlan(ctx)
+	if err != nil || !ok {
+		return b.Spending, err
 	}
-	var d planDoc
-	if err == nil {
-		err = json.Unmarshal(raw, &d)
+	return or(d.Spending, b.Spending), nil
+}
+
+// snapshotPlan saves the Plan's projection for the current month after a sync: the owner's saved document, the
+// resolved inputs the projection ran with, and the yearly path GET /api/plan shows, without the market
+// simulation. A month is never overwritten; nothing is stored while the plan can't be projected (no saved plan,
+// or no birth year). Failures are the caller's to log; the sync never fails over one.
+func (a *app) snapshotPlan(ctx context.Context) error {
+	d, ok, err := a.savedPlan(ctx)
+	if err != nil || !ok || d.BirthYear == 0 {
+		return err
 	}
-	return or(d.Spending, b.Spending), err
+	today := a.clock()
+	b, err := a.planBaseline(ctx, today)
+	if err != nil {
+		return err
+	}
+	in := resolvePlan(d, b, today)
+	years, _ := project(in)
+	doc, _ := json.Marshal(d)
+	inputs, _ := json.Marshal(in)
+	path, _ := json.Marshal(years)
+	_, err = a.db.ExecContext(ctx, `INSERT INTO plan_snapshots(month,doc,inputs,years) VALUES($1,$2,$3,$4) ON CONFLICT(month) DO NOTHING`,
+		today.Format("2006-01"), doc, inputs, path)
+	return err
 }
 
 func (a *app) goals(ctx context.Context, today time.Time) ([]goalView, error) {
@@ -1153,7 +1328,7 @@ func (a *app) goals(ctx context.Context, today time.Time) ([]goalView, error) {
 
 func (a *app) goalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/goals", func(w http.ResponseWriter, r *http.Request) {
-		v, err := a.goals(r.Context(), time.Now())
+		v, err := a.goals(r.Context(), a.clock())
 		if err != nil {
 			apiError(w, err)
 			return

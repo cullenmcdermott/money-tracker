@@ -60,3 +60,12 @@ export function rel(iso) {
   return d + (d === 1 ? ' day ago' : ' days ago')
 }
 export const ym = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+// Net worth change over a period [first, last]. Measured from the last point before the
+// period, so the move into the 1st counts in the new month; falls back to the first point
+// inside when there is no earlier one. `pts` is sorted by date. Null when the period has none.
+export function nwChange(pts, first, last) {
+  const inP = pts.filter(p => p.date >= first && p.date <= last)
+  if (!inP.length) return null
+  const prev = pts.filter(p => p.date < first).at(-1)
+  return inP.at(-1).total - (prev || inP[0]).total
+}

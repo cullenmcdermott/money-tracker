@@ -10,14 +10,17 @@ import (
 	"log"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // served only on DEBUG_ADDR, never on the app mux
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata" // zone data in the binary, so TZ works wherever the binary runs
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -28,7 +31,19 @@ var site embed.FS
 type app struct {
 	db        *sql.DB
 	simplefin simplefinClient
-	jev       *jevClient // nil = Jev off
+	jev       *jevClient       // nil = Jev off
+	now       func() time.Time // nil = time.Now
+	// jevAsk serializes the Jev merchant-asking step: the post-sync run and the background
+	// "Ask Jev again" run share it, so only one asks at a time.
+	jevAsk sync.Mutex
+}
+
+// clock is a.now() when set, else time.Now, so an app built without a clock still works.
+func (a *app) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func env(key, fallback string) string {
@@ -167,9 +182,11 @@ const institutionWordSQL = `COALESCE((SELECT w FROM regexp_split_to_table(lower(
 	WHERE w NOT IN ('charles','bank','us','the','investments','financial','group','of','and','na') AND length(w) > 2 LIMIT 1), '~')`
 
 func (a *app) monthly(ctx context.Context) ([]map[string]any, error) {
+	// A refund (cashflow.refund) is money out coming back in: it lowers spending, and is not income. A month whose
+	// refunds outweigh its charges stays net negative: clamping it would break income minus spending.
 	rows, err := a.db.QueryContext(ctx, `SELECT substr(date,1,7),
-		COALESCE(SUM(CASE WHEN amount>0 THEN amount END),0),
-		COALESCE(-SUM(CASE WHEN amount<0 THEN amount END),0)
+		COALESCE(SUM(CASE WHEN amount>0 AND NOT refund THEN amount END),0),
+		COALESCE(-SUM(CASE WHEN amount<0 OR refund THEN amount END),0)
 		FROM cashflow GROUP BY substr(date,1,7) ORDER BY 1`)
 	if err != nil {
 		return nil, err
@@ -222,7 +239,12 @@ func (a *app) routes() http.Handler {
 			apiError(w, err)
 			return
 		}
-		jsonResponse(w, 200, map[string]any{"simplefin_configured": a.simplefin.accessURL != "", "jev_enabled": a.jev != nil, "fund_lookups": os.Getenv("SEC_USER_AGENT") != "", "jev_merchants": jevMerchants, "jev_usage": usage})
+		accuracy, err := a.jevAccuracy(r.Context())
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		jsonResponse(w, 200, map[string]any{"simplefin_configured": a.simplefin.accessURL != "", "jev_enabled": a.jev != nil, "fund_lookups": os.Getenv("SEC_USER_AGENT") != "", "jev_merchants": jevMerchants, "jev_usage": usage, "jev_accuracy": accuracy})
 	})
 	mux.HandleFunc("POST /api/sync", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.syncNow(r.Context()); err != nil {
@@ -312,7 +334,8 @@ func (a *app) routes() http.Handler {
 		if r.URL.Query().Get("by") == "merchant" {
 			col, field = "COALESCE(NULLIF("+displayMerchantSQL+",''),t.name)", "merchant"
 		}
-		rows, err := a.db.QueryContext(r.Context(), `SELECT `+col+`, -SUM(t.amount) FROM cashflow t WHERE substr(t.date,1,7) BETWEEN $1 AND $2 AND t.amount<0 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
+		// Refunds net against what they were charged to, so a category can come out below zero for the period.
+		rows, err := a.db.QueryContext(r.Context(), `SELECT `+col+`, -SUM(t.amount) FROM cashflow t WHERE substr(t.date,1,7) BETWEEN $1 AND $2 AND (t.amount<0 OR t.refund) GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var key string
 			var amount int64
@@ -321,12 +344,13 @@ func (a *app) routes() http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /api/accounts", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := a.db.QueryContext(r.Context(), `SELECT a.institution,a.id,a.name,a.mask,a.type,a.user_type,a.guess_confident,a.subtype,a.current,a.available,a.currency,a.item_id FROM accounts a ORDER BY a.institution,a.name`)
+		rows, err := a.db.QueryContext(r.Context(), `SELECT a.institution,a.id,a.name,a.mask,a.type,a.user_type,a.guess_confident,a.subtype,a.current,a.available,a.currency,a.item_id,a.balance_date FROM accounts a ORDER BY a.institution,a.name`)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var institution, id, name, mask, typ, userType, subtype, currency, itemID string
 			var guessConfident bool
 			var current, available sql.NullInt64
-			err := rows.Scan(&institution, &id, &name, &mask, &typ, &userType, &guessConfident, &subtype, &current, &available, &currency, &itemID)
+			var balanceDate sql.NullString
+			err := rows.Scan(&institution, &id, &name, &mask, &typ, &userType, &guessConfident, &subtype, &current, &available, &currency, &itemID, &balanceDate)
 			var c, av any
 			if current.Valid {
 				c = current.Int64
@@ -334,7 +358,11 @@ func (a *app) routes() http.Handler {
 			if available.Valid {
 				av = available.Int64
 			}
-			return map[string]any{"institution": institution, "id": id, "name": name, "mask": mask, "type": typ, "type_source": typeSource(userType), "type_confident": userType != "" || guessConfident, "subtype": subtype, "current": c, "available": av, "currency": currency, "item_id": itemID}, err
+			var bd any
+			if balanceDate.Valid {
+				bd = balanceDate.String
+			}
+			return map[string]any{"institution": institution, "id": id, "name": name, "mask": mask, "type": typ, "type_source": typeSource(userType), "type_confident": userType != "" || guessConfident, "subtype": subtype, "current": c, "available": av, "currency": currency, "item_id": itemID, "balance_date": bd}, err
 		})
 	})
 	mux.HandleFunc("GET /api/transactions", func(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +456,7 @@ func (a *app) routes() http.Handler {
 			jsonResponse(w, 400, map[string]string{"error": periodErr})
 			return
 		}
-		rows, err := a.db.QueryContext(r.Context(), `SELECT COALESCE(NULLIF(merchant,''),name),SUM(amount) FROM cashflow WHERE amount>0 AND substr(date,1,7) BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
+		rows, err := a.db.QueryContext(r.Context(), `SELECT COALESCE(NULLIF(merchant,''),name),SUM(amount) FROM cashflow WHERE amount>0 AND NOT refund AND substr(date,1,7) BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 2 DESC,1`, lo, hi)
 		queryRows(w, rows, err, func(rows *sql.Rows) (any, error) {
 			var source string
 			var amount int64
@@ -453,6 +481,7 @@ func (a *app) routes() http.Handler {
 		})
 	})
 	a.categoryRoutes(mux)
+	a.unpairRoutes(mux)
 	a.accountRoutes(mux)
 	a.investmentRoutes(mux)
 	a.priceRoutes(mux)
@@ -561,6 +590,31 @@ func main() {
 	// reach it with a port-forward, e.g. DEBUG_ADDR=localhost:6060, then /debug/pprof/goroutine?debug=2.
 	if addr := os.Getenv("DEBUG_ADDR"); addr != "" {
 		go func() { slog.Error("debug server", "err", http.ListenAndServe(addr, nil)) }()
+	}
+	// Opt-in MCP over streamable HTTP for a chat gateway (off unless MCP_ADDR is set; MCP_TOKEN is required).
+	// This listener has no sign-in of its own: the gateway authenticates the owner, a network policy keeps the rest out.
+	mcpSrv, err := mcpHTTPServer(a)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if mcpSrv != nil {
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = mcpSrv.Shutdown(shutdownCtx)
+		}()
+		go func() {
+			ln, err := net.Listen("tcp", mcpSrv.Addr)
+			if err != nil {
+				slog.Error("mcp server", "err", err)
+				return
+			}
+			log.Printf("mcp: listening on %s", mcpSrv.Addr)
+			if err := mcpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("mcp server", "err", err)
+			}
+		}()
 	}
 	server := &http.Server{Addr: env("ADDR", ":8080"), Handler: tracedHandler(logRequests(security(mustAuth(ctx, a.routes())))),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,

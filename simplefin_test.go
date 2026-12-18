@@ -178,16 +178,16 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatalf("sync: HTTP %d %s", response.Code, response.Body.String())
 	}
-	if len(windows) != 3 || filters[2] != "" || windows[2][0] < now.Add(-14*24*time.Hour).Unix()-60 || windows[2][0] > now.Add(-14*24*time.Hour).Unix()+60 {
-		t.Errorf("repeat sync should read from 14 days before the last one: %v", windows)
+	if len(windows) != 3 || filters[2] != "" || windows[2][0] < now.Add(-44*24*time.Hour).Unix()-60 || windows[2][0] > now.Add(-44*24*time.Hour).Unix()+60 {
+		t.Errorf("repeat sync should read from 44 days before the last one: %v", windows)
 	}
-	// A row still pending from 30 days ago is read again, back to its date.
-	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES('old-hold','sf:checking',$1,-500,'SHARESALE',true)`, now.Add(-30*24*time.Hour).Format(time.DateOnly)); err != nil {
+	// A row still pending from 60 days ago is read again, back to its date.
+	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES('old-hold','sf:checking',$1,-500,'SHARESALE',true)`, now.Add(-60*24*time.Hour).Format(time.DateOnly)); err != nil {
 		t.Fatal(err)
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if want := now.Add(-30 * 24 * time.Hour).Truncate(24 * time.Hour).Unix(); response.Code != 200 || len(windows) != 4 || windows[3][0] != want {
+	if want := now.Add(-60 * 24 * time.Hour).Truncate(24 * time.Hour).Unix(); response.Code != 200 || len(windows) != 5 || windows[3][0] != want || windows[4][0] != want+45*24*60*60 {
 		t.Errorf("sync with an old pending row: HTTP %d, windows %v, want a start of %d", response.Code, windows, want)
 	}
 	var stale int // not sent again, so it was a hold that went away
@@ -203,7 +203,7 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if response.Code != 200 || len(windows) != 6 {
+	if response.Code != 200 || len(windows) != 7 {
 		t.Errorf("stale sync: HTTP %d, windows %v", response.Code, windows)
 	}
 	response = httptest.NewRecorder()
@@ -220,7 +220,7 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	}
 	response = httptest.NewRecorder()
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
-	if response.Code != 200 || len(windows) != 9 || filters[6] != "" || filters[7] != "credit" || filters[8] != "credit" || windows[8][1] != windows[6][0] {
+	if response.Code != 200 || len(windows) != 9 || filters[7] != "" || filters[8] != "credit" || windows[8][1] != windows[7][0] {
 		t.Errorf("new account backfill: HTTP %d, windows %v, filters %q", response.Code, windows, filters)
 	}
 	var creditBalance int64
@@ -250,6 +250,70 @@ func TestSimplefinClaimAndSync(t *testing.T) {
 	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
 	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "limit of 24 requests") || len(windows) != 9 {
 		t.Errorf("sync over budget: HTTP %d %s, windows %v", response.Code, response.Body.String(), windows)
+	}
+}
+
+// A sync that runs late in the evening stores the balance under the owner's local day, not the next
+// day that has already begun in UTC (the image ships no zone data, so TZ relies on the embedded time/tzdata).
+func TestBalanceDateIsLocal(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("no zone data: %v", err)
+	}
+	now := time.Date(2026, 9, 30, 23, 30, 0, 0, loc) // already 2026-10-01 in UTC
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
+	})
+	a.simplefin.now = func() time.Time { return now }
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var date string
+	if err := db.QueryRow(`SELECT date FROM balances WHERE account_id='sf:checking'`).Scan(&date); err != nil {
+		t.Fatal(err)
+	}
+	if date != "2026-09-30" || date == now.UTC().Format("2006-01-02") {
+		t.Errorf("balance date = %q; want the owner's local day 2026-09-30, not the UTC day", date)
+	}
+}
+
+// A normal daily sync is still one accounts request: 44 days back to the last sync plus the day added at
+// the end is a single 45-day window, so the request budget does not change. A sync that runs more than a
+// day late still makes one request too; the next sync reads the short gap after its window.
+func TestDailySyncMakesOneRequest(t *testing.T) {
+	for _, lag := range []time.Duration{2 * time.Hour, 23 * time.Hour, 30 * time.Hour} {
+		t.Run(lag.String(), func(t *testing.T) {
+			now := time.Now().UTC()
+			var windows [][2]int64
+			a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+				start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
+				end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
+				windows = append(windows, [2]int64{start, end})
+				fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"12.34","transactions":[]}]}`)
+			})
+			if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+				t.Fatal(err)
+			}
+			last := now.Add(-lag).Truncate(time.Second)
+			if _, err := db.Exec(`UPDATE items SET last_synced_at=$1 WHERE id=$2`, last.Format(time.RFC3339), simplefinItemID); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.syncSimplefin(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(windows) != 1 {
+				t.Fatalf("sync %v behind made %d accounts requests: %v", lag, len(windows), windows)
+			}
+			if span := windows[0][1] - windows[0][0]; span != 45*24*60*60 {
+				t.Errorf("sync %v behind: window spans %d seconds; want one 45-day request", lag, span)
+			}
+			if want := last.Add(-44 * 24 * time.Hour).Unix(); windows[0][0] != want {
+				t.Errorf("sync %v behind starts at %d; want 44 days before the last sync, %d", lag, windows[0][0], want)
+			}
+		})
 	}
 }
 
@@ -412,4 +476,242 @@ func TestSyncDue(t *testing.T) {
 	check("synced a day ago", true, `INSERT INTO items(id,last_synced_at) VALUES('simplefin', to_char(now() - interval '25 hours','YYYY-MM-DD"T"HH24:MI:SSOF'))`)
 	check("failed attempt an hour ago", false, `INSERT INTO items(id,last_synced_at) VALUES('simplefin', to_char(now() - interval '25 hours','YYYY-MM-DD"T"HH24:MI:SSOF'));
 		INSERT INTO simplefin_requests(at) VALUES(now() - interval '1 hour')`)
+}
+
+func newFakeBridge(t *testing.T, handler http.HandlerFunc) (*app, *sql.DB) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	a := app{db: db, simplefin: simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin"}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	return &a, db
+}
+
+// A brokerage never marks its sales posted, so pending rows sit at the 89-day fetch floor. The delete of the
+// fetch window uses the floor's calendar date, but the fetch starts at the floor's time of day: the floor's
+// day is only half covered, and a pending row posted before then is not asked for again. Rows 88, 89 and 90
+// days old must all survive the sync, and the sync must never ask for more than 89 days.
+func TestPendingAtSyncFloor(t *testing.T) {
+	now := time.Now().UTC()
+	day := func(days int) time.Time { return now.AddDate(0, 0, -days).Truncate(24 * time.Hour) }
+	rows := []struct {
+		id, date string
+		posted   int64
+	}{
+		{"s88", day(88).Format(time.DateOnly), day(88).Add(12 * time.Hour).Unix()},
+		{"s89", day(89).Format(time.DateOnly), day(89).Unix()}, // before the floor's time of day
+		{"s90", day(90).Format(time.DateOnly), day(90).Unix()},
+	}
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.ParseInt(r.URL.Query().Get("start-date"), 10, 64)
+		end, _ := strconv.ParseInt(r.URL.Query().Get("end-date"), 10, 64)
+		if start < now.Add(-89*24*time.Hour).Unix() {
+			t.Errorf("sync asked SimpleFIN for more than 89 days: start-date %d", start)
+		}
+		tx := make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row.posted >= start && row.posted < end { // the bridge honours start-date
+				tx = append(tx, fmt.Sprintf(`{"id":%q,"posted":%d,"amount":"-1000.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true}`, row.id, row.posted))
+			}
+		}
+		fmt.Fprintf(w, `{"accounts":[{"id":"checking","name":"Checking","currency":"USD","balance":"5000.00","transactions":[%s]}]}`, strings.Join(tx, ","))
+	})
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES($1,'sf:checking',$2,-100000,'SHARESALE',true)`, "sf:checking:"+row.id, row.date); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		var date string
+		var pending bool
+		if err := db.QueryRow(`SELECT date,pending FROM transactions WHERE id=$1`, "sf:checking:"+row.id).Scan(&date, &pending); err != nil {
+			t.Errorf("%s-day-old pending row lost from the sync: %v", strings.TrimPrefix(row.id, "s"), err)
+			continue
+		}
+		if date != row.date || !pending {
+			t.Errorf("%s-day-old row = %q, pending %v; want %q and still pending (a cash account keeps the flag)", strings.TrimPrefix(row.id, "s"), date, pending, row.date)
+		}
+	}
+}
+
+// A brokerage that never posts its sales: a pending sale counts as posted 14 days after its date, so it
+// reaches investment_activity; and when the bridge sends the same sale twice on one day while it settles --
+// once gross, once net of a small fee, then a journal out equal to the net -- only the net one counts.
+func TestPendingBrokerageRowSettles(t *testing.T) {
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	settled := today.AddDate(0, 0, -20) // older than 14 days: counts as posted
+	recent := today.AddDate(0, 0, -2)   // younger: stays pending
+	a, db := newFakeBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[
+			{"id":"broker","name":"Brokerage","currency":"USD","balance":"100000.00","transactions":[
+				{"id":"gross","posted":%d,"amount":"1000.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true},
+				{"id":"net","posted":%d,"amount":"995.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true},
+				{"id":"jour","posted":%d,"amount":"-995.00","description":"Journal To Checking XY99","pending":false},
+				{"id":"hold","posted":%d,"amount":"500.00","description":"SHARESALE","payee":"Fabrikam Broker","pending":true}]},
+			{"id":"checking","name":"Checking","currency":"USD","balance":"1000.00","transactions":[
+				{"id":"hold","posted":%d,"amount":"-50.00","description":"Rent check","pending":true}]}]}`,
+			settled.Add(12*time.Hour).Unix(), settled.Add(13*time.Hour).Unix(), settled.Add(14*time.Hour).Unix(), recent.Add(12*time.Hour).Unix(), today.AddDate(0, 0, -30).Add(12*time.Hour).Unix())
+	})
+	// A row an earlier sync stored that the bridge no longer sends: the sync ages it out on its own.
+	if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES
+			('sf:broker','simplefin','Brokerage','investment'),('sf:checking','simplefin','Checking','depository')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES
+			('sf:broker:stale','sf:broker',$1,25000,'Contribution',true)`, today.AddDate(0, 0, -30).Format(time.DateOnly)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncSimplefin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id      string
+		pending bool
+	}{
+		{"sf:broker:gross", false}, // 20 days old: counts as posted
+		{"sf:broker:net", false},
+		{"sf:broker:jour", false},
+		{"sf:broker:hold", true},   // 2 days old: still pending
+		{"sf:broker:stale", false}, // aged out even though the bridge stopped sending it
+		{"sf:checking:hold", true}, // a cash account keeps the flag SimpleFIN sends, 30 days on
+	} {
+		var pending bool
+		if err := db.QueryRow(`SELECT pending FROM transactions WHERE id=$1`, row.id).Scan(&pending); err != nil {
+			t.Errorf("%s missing: %v", row.id, err)
+		} else if pending != row.pending {
+			t.Errorf("%s pending = %v, want %v", row.id, pending, row.pending)
+		}
+	}
+	// The settled sale reaches investment_activity as a contribution; the gross duplicate does not count.
+	var kind string
+	var amount int64
+	if err := db.QueryRow(`SELECT kind,amount FROM investment_activity WHERE id='sf:broker:net'`).Scan(&kind, &amount); err != nil || kind != "contribution" || amount != 99500 {
+		t.Errorf("net sale in investment_activity = %q, %d, %v; want contribution, 99500", kind, amount, err)
+	}
+	for _, id := range []string{"sf:broker:gross", "sf:broker:hold"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM investment_activity WHERE id=$1`, id).Scan(&count); err != nil || count != 0 {
+			t.Errorf("%s counted in investment_activity: %d, %v; want not counted", id, count, err)
+		}
+	}
+	var staleCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM investment_activity WHERE id='sf:broker:stale'`).Scan(&staleCount); err != nil || staleCount != 1 {
+		t.Errorf("aged-out row in investment_activity: %d, %v; want 1", staleCount, err)
+	}
+}
+
+func TestBalanceDate(t *testing.T) {
+	now := time.Now().UTC()
+	// One account per balance-date case: yesterday, ten days ago, absent, and a future day.
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"accounts":[{"id":"fresh","name":"Fresh Checking","currency":"USD","balance":"10.00","balance-date":%d},{"id":"old","name":"Old Checking","currency":"USD","balance":"20.00","balance-date":%d},{"id":"missing","name":"Missing Checking","currency":"USD","balance":"30.00"},{"id":"future","name":"Future Checking","currency":"USD","balance":"40.00","balance-date":%d}]}`,
+			now.Add(-24*time.Hour).Unix(), now.Add(-10*24*time.Hour).Unix(), now.Add(24*time.Hour).Unix())
+	}))
+	defer server.Close()
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := app{db: db, simplefin: simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin"}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	a.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
+	if response.Code != 200 {
+		t.Fatalf("sync: HTTP %d %s", response.Code, response.Body.String())
+	}
+	today := now.Truncate(24 * time.Hour).Format("2006-01-02")
+	wantDate := map[string]any{
+		"sf:fresh":   now.Add(-24 * time.Hour).UTC().Format("2006-01-02"),
+		"sf:old":     now.Add(-10 * 24 * time.Hour).UTC().Format("2006-01-02"),
+		"sf:missing": nil, // no balance-date sent
+		"sf:future":  nil, // a future date is unknown
+	}
+	rows, err := db.Query(`SELECT id,balance_date FROM accounts ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var bd sql.NullString
+		if err := rows.Scan(&id, &bd); err != nil {
+			t.Fatal(err)
+		}
+		var got any
+		if bd.Valid {
+			got = bd.String
+		}
+		if got != wantDate[id] {
+			t.Errorf("accounts.balance_date for %s = %v, want %v", id, got, wantDate[id])
+		}
+	}
+	rows.Close()
+	// balances rows keep today's date and the synced amount, as before the balance-date column.
+	wantBalance := map[string]int64{"sf:fresh": 1000, "sf:future": 4000, "sf:missing": 3000, "sf:old": 2000}
+	brows, err := db.Query(`SELECT account_id,date,current FROM balances ORDER BY account_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for brows.Next() {
+		var id, date string
+		var cents int64
+		if err := brows.Scan(&id, &date, &cents); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if date != today || cents != wantBalance[id] {
+			t.Errorf("balances for %s = (%s, %d), want (%s, %d)", id, date, cents, today, wantBalance[id])
+		}
+	}
+	brows.Close()
+	if n != len(wantBalance) {
+		t.Errorf("balances rows = %d, want %d", n, len(wantBalance))
+	}
+	// GET /api/accounts returns the date, null when unknown. An account imported from a file has no
+	// balance date (like the missing one above), so it also comes back null and gets no UI note.
+	_, err = db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('sf:fileimport','simplefin','File Import Checking','depository')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []struct {
+		ID          string  `json:"id"`
+		BalanceDate *string `json:"balance_date"`
+	}
+	a.call(t, "GET", "/api/accounts", nil, 200, &list)
+	got := map[string]*string{}
+	for _, acct := range list {
+		got[acct.ID] = acct.BalanceDate
+	}
+	for id, want := range wantDate {
+		var wantStr *string
+		if s, ok := want.(string); ok {
+			wantStr = &s
+		}
+		if (got[id] == nil) != (wantStr == nil) || (wantStr != nil && *got[id] != *wantStr) {
+			t.Errorf("GET /api/accounts balance_date for %s = %v, want %v", id, got[id], want)
+		}
+	}
+	if s, ok := got["sf:fileimport"]; !ok || s != nil {
+		t.Errorf("GET /api/accounts balance_date for sf:fileimport = %v, want null", got["sf:fileimport"])
+	}
 }

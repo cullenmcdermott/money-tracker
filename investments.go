@@ -19,6 +19,9 @@ import (
 //
 // Balances come from the balances table (daily from the Monarch import, then each sync); a date's balance is the
 // latest one on or before it. months[] holds month-end balances and cumulative "added" for the charts.
+//
+// For "all" each account is followed from the first date it has both a balance and activity (its "since"), so
+// money that arrives before the first transaction is part of the start rather than of the market change.
 
 func (a *app) investmentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/investments", func(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +94,7 @@ type investmentAccount struct {
 	ID          string  `json:"id"`
 	Institution string  `json:"institution"`
 	Name        string  `json:"name"`
+	Since       string  `json:"since"` // the first date this account is followed from, later than the period's from when it opens late
 	Start       int64   `json:"start"`
 	End         int64   `json:"end"`
 	Added       int64   `json:"added"`
@@ -169,13 +173,32 @@ func (a *app) investments(ctx context.Context, period string) (map[string]any, e
 	}
 	for i := range list {
 		ia := &list[i]
-		// The balance just before the period starts, so a contribution on day one counts as added, not as start;
-		// for "all" there is nothing before, so it is the first balance and that day's activity is left out.
-		startDate := from.AddDate(0, 0, -1)
+		// The balance just before the period starts, so a contribution on day one counts as added, not as start.
+		// For "all" there is nothing before, so each account starts on the day before the first date it has both a
+		// balance and activity, and activity is counted from that date. Money that arrives before its first
+		// transaction, a rollover from an old plan for instance, then stays in the start instead of being counted
+		// as market growth; an account with no activity starts before its first balance, at nothing, and so gets
+		// no percentage.
+		startDate, actFrom := from.AddDate(0, 0, -1), fromS
 		if period == "all" {
-			startDate = from
-			fromS = from.AddDate(0, 0, 1).Format("2006-01-02")
+			var bal, act sql.NullString
+			if err := a.db.QueryRowContext(ctx, `SELECT (SELECT MIN(date) FROM balances WHERE account_id=$1),
+				(SELECT MIN(date) FROM investment_activity WHERE account_id=$1 AND kind IN ('contribution','income'))`, ia.ID).Scan(&bal, &act); err != nil {
+				return nil, err
+			}
+			first := ""
+			for _, d := range []sql.NullString{bal, act} {
+				if d.Valid && d.String > first {
+					first = d.String
+				}
+			}
+			if first != "" {
+				startDate, _ = time.Parse("2006-01-02", first)
+				startDate = startDate.AddDate(0, 0, -1)
+				actFrom = first
+			}
 		}
+		ia.Since = actFrom
 		if ia.Start, err = balanceAt(ia.ID, startDate.Format("2006-01-02")); err != nil {
 			return nil, err
 		}
@@ -184,7 +207,7 @@ func (a *app) investments(ctx context.Context, period string) (map[string]any, e
 		}
 		added := map[string]int64{} // by month
 		rows, err := a.db.QueryContext(ctx, `SELECT date, kind, amount FROM investment_activity
-			WHERE account_id=$1 AND date>=$2 AND date<=$3 AND kind IN ('contribution','income')`, ia.ID, fromS, endS)
+			WHERE account_id=$1 AND date>=$2 AND date<=$3 AND kind IN ('contribution','income')`, ia.ID, actFrom, endS)
 		if err != nil {
 			return nil, err
 		}

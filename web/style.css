@@ -368,6 +368,12 @@ a.btn{text-decoration:none}
 .rvhint a,.notecap a{color:var(--accent)}
 .warn2{color:var(--err)}
 .glist,.mlist,.mkids{list-style:none;margin:0;padding:0}
+.rvbulk{margin:0 0 10px}
+.rvbulkpanel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+.rvbulks{list-style:none;margin:0 0 10px;padding:0;max-height:320px;overflow:auto}
+.rvbulks li{padding:5px 0;border-top:1px solid var(--line2)}
+.rvbulks li:first-child{border-top:0}
+.rvbulks label{display:flex;gap:8px;align-items:baseline;cursor:pointer}
 .glist{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .gwrap{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s ease,opacity .18s ease;border-top:1px solid var(--line2)}
 .gwrap:first-child{border-top:0}

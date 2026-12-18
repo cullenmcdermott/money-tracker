@@ -132,3 +132,50 @@ func TestInvestmentsBreakdown(t *testing.T) {
 		t.Errorf("June = %v to %v, brokerage %+v", jun["from"], jun["to"], b)
 	}
 }
+
+// A rollover that arrives as a balance with no transaction of its own must not be counted as market growth.
+func TestInvestmentsAllStart(t *testing.T) {
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO items(id) VALUES('item');
+		INSERT INTO accounts(id,item_id,institution,name,guessed_type) VALUES
+			('idx','item','Fabrikam Securities','Index Fund','investment'),('rth','item','Contoso Investments','Roth IRA','investment'),
+			('hsa','item','Fabrikam Securities','HSA','investment');
+		INSERT INTO balances(account_id,date,current) VALUES
+			('idx','2026-01-01',100000),('idx','2026-06-30',110000),
+			('hsa','2026-02-01',25000),('hsa','2026-06-30',30000),
+			('rth','2026-01-15',500000),('rth','2026-03-01',9500000),('rth','2026-06-30',12000000);
+		INSERT INTO transactions(id,account_id,date,amount,name) VALUES
+			('idx-pay','idx','2026-02-01',50000,'Funds Received'),
+			('rth-pay','rth','2026-03-05',200000,'Payroll Contribution'),
+			('rth-div','rth','2026-04-01',5000,'Dividend')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&app{db: db}).investments(context.Background(), "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]investmentAccount{}
+	for _, a := range got["accounts"].([]investmentAccount) {
+		by[a.ID] = a
+	}
+	// The Roth starts where it has both a balance and its first contribution (03-05), not at the 500,000 of 01-15.
+	r := by["rth"]
+	if r.Since != "2026-03-05" || r.Start != 9500000 || r.Added != 200000 || r.Dividends != 5000 || r.End != 12000000 {
+		t.Errorf("roth = %+v", r)
+	}
+	if r.Market != r.End-r.Start-r.Added-r.Dividends {
+		t.Errorf("roth does not add up: %+v", r)
+	}
+	// The index fund is followed from its first contribution; the page only adds a date when it is later than the period's.
+	if got["from"] != "2026-01-01" || by["idx"].Since != "2026-02-01" || by["idx"].Start != 100000 || by["idx"].Added != 50000 || by["idx"].End != 110000 {
+		t.Errorf("from = %v, index = %+v", got["from"], by["idx"])
+	}
+	// With nothing to count as added, the HSA starts before its first balance, at nothing, and so gets no percentage.
+	if h := by["hsa"]; h.Since != "2026-02-01" || h.Start != 0 || h.Added != 0 || h.End != 30000 {
+		t.Errorf("hsa = %+v", h)
+	}
+}

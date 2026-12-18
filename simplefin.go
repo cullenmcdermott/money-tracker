@@ -32,7 +32,8 @@ const simplefinItemID = "simplefin"
 type simplefinClient struct {
 	client    *http.Client
 	accessURL string
-	progress  *syncProgress // nil in tests that don't watch it
+	progress  *syncProgress    // nil in tests that don't watch it
+	now       func() time.Time // nil = time.Now, so tests can simulate later sync days
 }
 
 // syncProgress is the running sync's current step, polled by the Settings page. Its methods are no-ops on nil.
@@ -133,10 +134,14 @@ func (a *app) syncSimplefin(ctx context.Context) (err error) {
 			a.simplefin.progress.set("Suggesting account types", 0, 0)
 		}
 		a.jevAccountTypes(ctx) // best effort: failures are logged and never fail the sync
+		a.jevMerchants(ctx)    // ditto, for uncategorized merchants with no saved Jev answer
 		a.simplefin.progress.set("Checking for charges worth a look", 0, 0)
 		a.alertsAfterSync(ctx) // best effort too
 		if err := a.fundLookups(ctx); err != nil {
 			log.Printf("sec: %v", err) // best effort: held funds stay unclassified
+		}
+		if err := a.snapshotPlan(ctx); err != nil {
+			log.Printf("plan snapshot: %v", err) // best effort: this month just goes unrecorded
 		}
 	}
 	return err
@@ -291,6 +296,7 @@ type simplefinAccount struct {
 	Currency         string                 `json:"currency"`
 	Balance          string                 `json:"balance"`
 	AvailableBalance *string                `json:"available-balance"`
+	BalanceDate      int64                  `json:"balance-date"` // Unix seconds when the balance was last updated; missing or zero means unknown
 	Transactions     []simplefinTransaction `json:"transactions"`
 	Holdings         []json.RawMessage      `json:"holdings"` // not in the protocol, but Bridge sends it for some brokerages
 }
@@ -328,13 +334,25 @@ func spendSimplefinRequest(ctx context.Context, db *sql.DB) error {
 	return err
 }
 
+// localDay returns t at midnight in its own zone: the owner's calendar day.
+func localDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
 func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, accessURL string) (string, error) {
-	now := time.Now().UTC()
-	today := now.Truncate(24 * time.Hour)
+	now := time.Now()
+	if s.now != nil {
+		now = s.now()
+	}
+	// Calendar dates (today's balance and holdings snapshot) are the owner's local day, so a sync that runs
+	// after local midnight does not stamp tomorrow's date. Bank transaction dates from SimpleFIN stay in UTC:
+	// they carry no local time.
+	today := localDay(now)
 	end := now.Add(24 * time.Hour)
 	floor := now.Add(-89 * 24 * time.Hour)
-	// After the first sync, only re-read 14 days before the last one (pending charges post late); accounts we have
-	// never seen get the rest of their history in a second pass below.
+	// After the first sync, only re-read 44 days before the last one (pending charges post late, and an institution
+	// can stay down for weeks while last_synced_at still advances); accounts we have never seen get the rest of
+	// their history in a second pass below.
 	start := floor
 	var lastSynced sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT last_synced_at FROM items WHERE id=$1`, itemID).Scan(&lastSynced); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -345,8 +363,10 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 		if err != nil {
 			return "", fmt.Errorf("invalid last sync time: %w", err)
 		}
-		if since := last.Add(-14 * 24 * time.Hour); since.After(start) {
+		reRead := false
+		if since := last.Add(-44 * 24 * time.Hour); since.After(start) {
 			start = since
+			reRead = true
 		}
 		// A row still pending from before that is read again until it posts (brokerage sales can stay pending
 		// for weeks); a pending row older than the floor stays as it is.
@@ -359,9 +379,23 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			if d.Before(floor) {
 				start = floor
 			}
+			reRead = false
+		}
+		// 44 days back plus the day added at the end is one 45-day request, so a plain re-read ends a day
+		// after the last sync even when the sync ran late; anything after the limit is read again by the
+		// next sync. A wider window (an old pending row, or the floor) is asked for up to now instead.
+		if limit := start.Add(45 * 24 * time.Hour); reRead && end.After(limit) {
+			end = limit
 		}
 	}
-	windowDate := start.Format("2006-01-02")
+	// The delete below must only clear days the fetch fully covers: it starts at start's time of day, so when
+	// start is not midnight its own day is only half covered, and a pending row posted before then would be
+	// deleted without ever being asked for again (the floor's time of day is not midnight).
+	deleteFrom := start
+	if day := localDay(deleteFrom); !day.Equal(deleteFrom) {
+		deleteFrom = day.AddDate(0, 0, 1)
+	}
+	windowDate := deleteFrom.Format("2006-01-02")
 	u, err := url.Parse(accessURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User == nil {
 		return "", errors.New("invalid SimpleFIN access URL")
@@ -497,6 +531,13 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 				available = nil
 			}
 		}
+		// balance-date is the day the institution last updated the balance; a missing, zero or future value is unknown.
+		var balanceDate any
+		if account.BalanceDate > 0 {
+			if d := time.Unix(account.BalanceDate, 0).UTC(); !d.After(now) {
+				balanceDate = d.Format("2006-01-02")
+			}
+		}
 		institution := account.Org.Name
 		if institution == "" {
 			institution = connections[account.ConnectionID]
@@ -511,9 +552,9 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 			cents = current
 		}
 		guess, confident := guessAccountType(institution, account.Name, cents)
-		_, err = dbtx.ExecContext(ctx, `INSERT INTO accounts(id,item_id,institution,name,current,available,currency,guessed_type,guess_confident) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT(id) DO UPDATE SET institution=COALESCE(NULLIF(excluded.institution,''),accounts.institution),name=excluded.name,current=excluded.current,available=excluded.available,currency=excluded.currency,guessed_type=`+guessedTypeSQL("excluded.name", "excluded.guessed_type", "excluded.guess_confident")+`,guess_confident=excluded.guess_confident OR `+jevKept("excluded.name", "excluded.guess_confident"),
-			accountID, itemID, institution, account.Name, balance, available, currency, guess, confident)
+		_, err = dbtx.ExecContext(ctx, `INSERT INTO accounts(id,item_id,institution,name,current,available,currency,guessed_type,guess_confident,balance_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT(id) DO UPDATE SET institution=COALESCE(NULLIF(excluded.institution,''),accounts.institution),name=excluded.name,current=excluded.current,available=excluded.available,currency=excluded.currency,balance_date=excluded.balance_date,guessed_type=`+guessedTypeSQL("excluded.name", "excluded.guessed_type", "excluded.guess_confident")+`,guess_confident=excluded.guess_confident OR `+jevKept("excluded.name", "excluded.guess_confident"),
+			accountID, itemID, institution, account.Name, balance, available, currency, guess, confident, balanceDate)
 		if err != nil {
 			return "", err
 		}
@@ -526,12 +567,38 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 				return "", err
 			}
 		}
+		// The day's history keeps the last sync's array; an account that sends no holdings gets no row.
+		if len(account.Holdings) > 0 {
+			raw, err := json.Marshal(account.Holdings)
+			if err != nil {
+				return "", err
+			}
+			if _, err := dbtx.ExecContext(ctx, `INSERT INTO holdings_history(account_id,date,holdings) VALUES($1,$2,$3) ON CONFLICT(account_id,date) DO UPDATE SET holdings=excluded.holdings`, accountID, today.Format("2006-01-02"), raw); err != nil {
+				return "", err
+			}
+		}
 		if balance != nil {
 			if _, err := dbtx.ExecContext(ctx, `INSERT INTO balances(account_id,date,current) VALUES($1,$2,$3) ON CONFLICT(account_id,date) DO UPDATE SET current=excluded.current`, accountID, today.Format("2006-01-02"), current); err != nil {
 				return "", err
 			}
 		} else if _, err := dbtx.ExecContext(ctx, `DELETE FROM balances WHERE account_id=$1 AND date=$2`, accountID, today.Format("2006-01-02")); err != nil {
 			return "", err
+		}
+		// Brokerages can leave a sale pending for weeks and never mark it posted; on investment and other
+		// accounts a row counts as posted 14 days after its date, so it still reaches investment_activity.
+		// Cash and card accounts keep the pending flag SimpleFIN sends.
+		var acctType string
+		if err := dbtx.QueryRowContext(ctx, `SELECT type FROM accounts WHERE id=$1`, accountID).Scan(&acctType); err != nil {
+			return "", err
+		}
+		countsAsPosted := acctType == "investment" || acctType == "other"
+		pendingFloor := today.Add(-14 * 24 * time.Hour).Format("2006-01-02")
+		if countsAsPosted {
+			// Rows an earlier sync stored while the sale was still pending count as posted once they age out;
+			// this runs before the delete below, which clears pending rows for a re-read.
+			if _, err := dbtx.ExecContext(ctx, `UPDATE transactions SET pending=false WHERE account_id=$1 AND pending AND date<=$2`, accountID, pendingFloor); err != nil {
+				return "", err
+			}
 		}
 		if _, err := dbtx.ExecContext(ctx, `DELETE FROM transactions WHERE account_id=$1 AND pending AND date>=$2`, accountID, windowDate); err != nil {
 			return "", err
@@ -551,9 +618,13 @@ func (s simplefinClient) syncItem(ctx context.Context, db *sql.DB, itemID, acces
 				continue
 			}
 			date := time.Unix(posted, 0).UTC().Format("2006-01-02")
+			pending := transaction.Pending || transaction.Posted == 0
+			if countsAsPosted && pending && date <= pendingFloor {
+				pending = false
+			}
 			_, err = dbtx.ExecContext(ctx, `INSERT INTO transactions(id,account_id,date,amount,name,merchant,pending) VALUES($1,$2,$3,$4,$5,$6,$7)
 				ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,date=excluded.date,amount=excluded.amount,name=excluded.name,merchant=excluded.merchant,pending=excluded.pending`,
-				"sf:"+account.ID+":"+transaction.ID, accountID, date, amount, transaction.Description, transaction.Payee, transaction.Pending || transaction.Posted == 0)
+				"sf:"+account.ID+":"+transaction.ID, accountID, date, amount, transaction.Description, transaction.Payee, pending)
 			if err != nil {
 				return "", err
 			}

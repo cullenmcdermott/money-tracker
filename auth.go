@@ -387,13 +387,6 @@ func (a *authn) handler(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/") {
-			var s session
-			if a.unseal(mcpToken, tok, &s) && a.now().Unix() < s.Exp {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
 		// The SPA shell and assets are protected too; an unauthenticated page load just bounces to login.
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !strings.HasPrefix(r.URL.Path, "/api/") {
 			http.Redirect(w, r, "/auth/login?return="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
@@ -401,5 +394,21 @@ func (a *authn) handler(next http.Handler) http.Handler {
 		}
 		jsonResponse(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The read-only MCP bearer token is accepted only for the documented API paths (mcpPaths, matching
+		// mcpGetDoc); anything else is refused. Checked before the ServeMux cleans the path, so tricks like
+		// /api/accounts/../suggestions get a flat 403 instead of reaching a handler.
+		if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && !a.disabled && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/") {
+			var s session
+			if a.unseal(mcpToken, tok, &s) && a.now().Unix() < s.Exp {
+				if !mcpPaths[r.URL.Path] {
+					jsonResponse(w, http.StatusForbidden, map[string]string{"error": "the MCP token only reads the documented API paths"})
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

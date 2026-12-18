@@ -1,5 +1,5 @@
 import './style.css'
-import { $, esc, privacy, usd0, usd2, pct, f1, clip, axis, niceStep, icon, brandHTML, mName, mShort, dShort, dMed, dLong, rel, ym } from './util.js'
+import { $, esc, privacy, usd0, usd2, pct, f1, clip, axis, niceStep, icon, brandHTML, mName, mShort, dShort, dMed, dLong, rel, ym, nwChange } from './util.js'
 
 /* ---------- API ---------- */
 async function api(path, options, withTotal) {
@@ -87,13 +87,47 @@ const load = (k, path, withTotal) => cache.has(k) ? 0 : api(path, null, withTota
 const ensurePeriod = key => Promise.all([load('c:' + key, '/summary/categories?month=' + key), load('i:' + key, '/summary/income?month=' + key), load('u:' + key, `/transactions?uncategorized=1&month=${key}&limit=1`, true)])
 const periodReady = key => ['c:', 'i:', 'u:'].every(p => cache.has(p + key))
 
+// Recategorizing a transaction, retyping an account or merging merchants moves money between categories and
+// account groups, so every total is stale. refreshTotals marks the core data, the caches and the investments,
+// recurring and alerts lists stale, refetches them behind the numbers already on screen (state.loaded never
+// drops, so the page never flashes back to its loading state) and renders once, keeping the scroll position
+// and any open editor. The views with their own list (transactions, review, merchants) repaint in place
+// instead, because render() would empty them until their refetch lands.
+async function refreshTotals() {
+  INV.data = null
+  // loadCore also clears the caches and nulls recurring and alerts; if it fails, clear them here too so the
+  // refetches below do not short-circuit on the stale cache and repaint the old totals under the error banner.
+  try { await loadCore(); state.err = '' } catch (e) { state.err = e.message; cache.clear(); acctTx.clear(); state.perr = {} }
+  const v = state.view, byM = state.spendBy === 'merchant'
+  try {
+    if (v === 'overview') await ensurePeriod(periodKey())
+    else if (v === 'report') await Promise.all(MONTHS.filter(k => k <= state.month).slice(-12).flatMap(k => [load('c:' + k, '/summary/categories?month=' + k), load('i:' + k, '/summary/income?month=' + k)]))
+    else if (v === 'spending') await Promise.all([periodKey(), ...spendPrior()].map(k => load((byM ? 'm:' : 'c:') + k, `/summary/categories?month=${k}${byM ? '&by=merchant' : ''}`)))
+    else if (v === 'investments') { INV.err = ''; INV.data = await api('/investments?period=' + INV.period) }
+    else if (v === 'recurring') D.recurring = await api('/recurring')
+    else if (v === 'alerts') D.alerts = await api('/alerts')
+    else if (v === 'accounts' && state.open) { try { acctTx.set(state.open, { rows: await api(`/transactions?account_id=${encodeURIComponent(state.open)}&limit=6`) }) } catch (e) { acctTx.set(state.open, { err: e.message }) } }
+    else if (v === 'transactions') await fetchTx('keep') // reload the rows shown; render() would clear the list back to its loading state
+    else if (v === 'merchants') await loadMerchants() // repaint the list in place; render() would empty #mroot until the refetch lands
+    // review keeps its own inbox: rvAccept removes the accepted group in place and rvUndo refetches the list, so this view never renders here
+  } catch { /* a failed refetch: the view's own loader shows its Retry when it runs again */ }
+  // These views repaint in place, so a full render() is skipped; swap the header banner in place instead so a
+  // failed loadCore above is still visible without dropping the list (the banner is the first child of #main).
+  if (v !== 'transactions' && v !== 'review' && v !== 'merchants') render()
+  else if (state.err) { const main = $('#main'), old = main.firstElementChild; if (old?.classList.contains('notice')) old.remove(); const tpl = document.createElement('template'); tpl.innerHTML = banner(); main.prepend(tpl.content) }
+}
+
 /* ---------- flow model ---------- */
 function buildModel(key) {
   const t = totals(periodMonths()), total = Math.max(t.income, t.expense)
-  const cats = cache.get('c:' + key).map(r => ({ raw: r.category, name: catName(r.category), amt: r.amount }))
+  // A category refunded more than it was charged nets at or below zero: it gets no outflow band, its total shows
+  // as Refunds on the income side, so no band ever has a negative width.
+  const refunds = cache.get('c:' + key).filter(r => r.amount <= 0).reduce((s, r) => s + r.amount, 0)
+  const cats = cache.get('c:' + key).filter(r => r.amount > 0).map(r => ({ raw: r.category, name: catName(r.category), amt: r.amount }))
   const inc = cache.get('i:' + key), top = inc.slice(0, 3), rest = inc.slice(3).reduce((s, r) => s + r.amount, 0)
   const src = top.map((r, i) => ({ id: 'src:' + i, name: r.source, amt: r.amount, kind: 'src', color: 'var(--income)', f: { flow: 'in', q: r.source } }))
   if (rest > 0) src.push({ id: 'src:other', name: 'Other', amt: rest, kind: 'src', color: 'var(--income)', f: { flow: 'in' } })
+  if (refunds < 0) src.push({ id: 'src:refunds', name: 'Refunds', amt: -refunds, kind: 'src', color: 'var(--ink2)' })
   if (t.expense > t.income) src.push({ id: 'src:savings', name: 'From savings', amt: t.expense - t.income, kind: 'src', color: 'var(--ink2)' })
   let out = cats.map((c, i) => ({ id: 'cat:' + i, name: c.name, amt: c.amt, kind: 'cat', color: catColor(c.raw), f: { cat: c.raw === '' ? '__none' : c.raw } }))
   // Categories under 3% of spending fold into one flow (the top 6 always show) until it is clicked open.
@@ -204,9 +238,9 @@ function nwHTML() {
   const pts = nwPoints()
   if (!pts.length) return `<div class="nwbig">—</div><div class="nwd">No balance history for these months.</div><p class="cap">Balances are recorded at each sync. <button class="linkbtn" data-act="go" data-v="settings">Settings ${icon('arrow', 14)}</button></p>`
   const ms = periodMonths(), first = ms[0] + '-01', last = ms.at(-1) + '-31'
-  const inP = pts.filter(p => p.date >= first && p.date <= last)
+  const df = nwChange(pts, first, last)
   let d
-  if (inP.length > 1) { const a = inP[0], b = inP.at(-1), df = b.total - a.total; d = `${df >= 0 ? '+' : '−'}${usd0(Math.abs(df))}${state.mode === 'range' ? ' over these months' : ` in ${state.mode === 'month' ? mName(state.month) : state.year} (shaded)`}` }
+  if (df !== null) { d = `${df >= 0 ? '+' : '−'}${usd0(Math.abs(df))}${state.mode === 'range' ? ' over these months' : ` in ${state.mode === 'month' ? mName(state.month) : state.year} (shaded)`}` }
   else d = 'No balance history for this period.'
   return `<div class="nwbig" id="nwval">${usd0(pts.at(-1).total)}</div><div class="nwd" id="nwlbl">${d}</div><div class="nwad" id="nwad">${nwSplit(pts.at(-1))}</div>
    ${pts.length > 1 ? `<button class="nwc" data-act="go" data-v="accounts" aria-label="Net worth trend since ${dShort(pts[0].date)}. Open accounts." id="nwc"></button>` : ''}
@@ -460,9 +494,9 @@ function paintTx() {
 const clearHTML = () => filtersActive() ? `<button class="btn ghost clr" data-act="txclear">${icon('x', 16)}Clear</button>` : ''
 const cashAcct = t => t.account_type === 'depository' || t.account_type === 'credit'
 function catCell(t) {
-  if (t.transfer) return '<span class="dot" style="background:var(--cat-transfer)"></span>Transfer'
-  if (!cashAcct(t)) return '<span class="dot" style="background:var(--cat-transfer)"></span>Not in cash flow'
   if (state.editing === t.id) return editorHTML(t)
+  if (t.transfer) return `<button class="catbtn" data-act="pick" data-id="${esc(t.id)}" aria-label="Transfer, options for ${esc(t.merchant || t.name)}"><span class="dot" style="background:var(--cat-transfer)"></span>Transfer</button>`
+  if (!cashAcct(t)) return '<span class="dot" style="background:var(--cat-transfer)"></span>Not in cash flow'
   const label = catName(t.category)
   if (t.category === '') return `<button class="uncat" data-act="pick" data-id="${esc(t.id)}" aria-label="Uncategorized, choose a category for ${esc(t.merchant || t.name)}">Uncategorized ${icon('chevD', 14)}</button>`
   return `<button class="catbtn" data-act="pick" data-id="${esc(t.id)}" aria-label="${esc(label)}, change category for ${esc(t.merchant || t.name)}"><span class="dot" style="background:${catColor(t.category)}"></span>${esc(label)}</button>`
@@ -470,6 +504,9 @@ function catCell(t) {
 function editorHTML(t) {
   const names = D.cats.includes(t.category) || t.category === '' ? D.cats : [...D.cats, t.category]
   const pattern = (t.merchant || t.name).trim().slice(0, 60)
+  if (t.transfer) return `<div class="editor">Paired with the other side of this transfer.
+    <button class="btn ghost sm" data-act="unpair" data-id="${esc(t.id)}">Not a transfer</button>
+    <button class="linkbtn" data-act="pickcancel">Cancel</button></div>`
   if (state.editNew) return `<div class="editor"><input class="fsel newcat" id="newcat" maxlength="60" placeholder="New category name" autocomplete="off" aria-label="New category name for ${esc(t.merchant || t.name)}" data-id="${esc(t.id)}">
     <button class="btn sm" data-act="newsave" data-id="${esc(t.id)}">Save</button>
     <label class="always"><input type="checkbox" id="always"> Always use this for ${esc(pattern)}</label>
@@ -504,7 +541,7 @@ function transactions() {
   const F = state.f
   const catOpts = [...D.cats]; if (F.cat !== 'all' && F.cat !== '__none' && !catOpts.includes(F.cat)) catOpts.push(F.cat)
   const flowTag = F.flow ? `<button class="btn ghost sm flowtag" data-act="unflow">${F.flow === 'in' ? 'Money in only' : 'Money out only'} ${icon('x', 14)}</button>` : ''
-  return `${banner()}<div class="pagehead"><h1>Transactions</h1><span class="muted" id="txcount"></span><a class="btn ghost sm" href="#alerts" style="margin-left:auto">Alerts${openAl().length ? ` (${openAl().length})` : ''}</a><a class="btn ghost sm" href="#review">Review by merchant ${icon('arrow', 14)}</a></div>
+  return `${banner()}<div class="pagehead"><h1>Transactions</h1><span class="muted" id="txcount"></span><a class="btn ghost sm" href="#alerts" style="margin-left:auto">Alerts${(D.alerts || []).length ? ` (${(D.alerts || []).length})` : ''}</a><a class="btn ghost sm" href="#review">Review by merchant ${icon('arrow', 14)}</a></div>
   <div class="filters">
    <select data-f="month" aria-label="Month"><option value="all">All months</option>${F.month.includes('..') ? `<option value="${F.month}" selected>${esc(rangeLabel(monthsBetween(...F.month.split('..'))))}</option>` : ''}${YEARS.map(y => `<option value="${y}" ${F.month === String(y) ? 'selected' : ''}>All of ${y}</option>`).join('')}${[...MONTHS].reverse().map(m => `<option value="${m}" ${F.month === m ? 'selected' : ''}>${mName(m)}</option>`).join('')}</select>
    <select data-f="cat" aria-label="Category"><option value="all">All categories</option><option value="__none" ${F.cat === '__none' ? 'selected' : ''}>Uncategorized</option>${catOpts.map(c => `<option value="${esc(c)}" ${F.cat === c ? 'selected' : ''}>${esc(catName(c))}</option>`).join('')}</select>
@@ -529,9 +566,7 @@ async function applyCat(id, val, always) {
     catch (e) { state.txMsg = { t: e.status === 409 ? `Saved for this transaction. A rule for “${pattern}” already exists; change it under Settings, Rules.` : `Saved for this transaction, but the rule failed: ${e.message}`, err: true } }
   }
   state.editing = null
-  cache.clear(); state.perr = {}
-  api('/categories').then(c => { D.cats = c }).catch(() => {})
-  fetchTx('keep')
+  await refreshTotals()
 }
 
 /* ---------- Accounts ---------- */
@@ -553,7 +588,7 @@ function accounts() {
     html += `<section class="panel acctgroup" style="padding-left:0;padding-right:0"><div class="gh"><h2>${label}</h2><b>${usd0(list.reduce((s, a) => s + (a.current ?? 0), 0))}</b></div>`
     for (const a of list) {
       const open = state.open === a.id, det = acctTx.get(a.id)
-      html += `<div class="arow${open ? ' open' : ''}"><button data-act="acct" data-id="${esc(a.id)}" aria-expanded="${open}"><span><span class="n">${esc(a.institution)} ${esc(a.name)}</span><br><span class="s">${a.mask ? '••' + esc(a.mask) : ''}${a.type_confident ? '' : ' <span class="tag">Check type</span>'}${errIds.has(a.item_id) ? ` <span class="warn">${icon('alert', 14)}Needs attention</span>` : ''}</span></span><span class="b">${a.current == null ? '—' : privacy.on && groupSum ? `${pct(Math.abs(a.current / groupSum))}<small class="muted" style="font-weight:400;font-size:12px"> of ${label.toLowerCase()}</small>` : usd0(a.current)}</span><span class="ch">${icon('chevR', 16)}</span></button>`
+      html += `<div class="arow${open ? ' open' : ''}"><button data-act="acct" data-id="${esc(a.id)}" aria-expanded="${open}"><span><span class="n">${esc(a.institution)} ${esc(a.name)}</span><br><span class="s">${a.mask ? '••' + esc(a.mask) : ''}${a.type_confident ? '' : ' <span class="tag">Check type</span>'}${a.balance_date && Date.now() - new Date(a.balance_date + 'T12:00:00Z') > 3 * 86400000 ? ` <span class="tag warn">Balance from ${esc(dShort(a.balance_date))}</span>` : ''}${errIds.has(a.item_id) ? ` <span class="warn">${icon('alert', 14)}Needs attention</span>` : ''}</span></span><span class="b">${a.current == null ? '—' : privacy.on && groupSum ? `${pct(Math.abs(a.current / groupSum))}<small class="muted" style="font-weight:400;font-size:12px"> of ${label.toLowerCase()}</small>` : usd0(a.current)}</span><span class="ch">${icon('chevR', 16)}</span></button>`
       if (open) {
         const rows = !det ? '<p class="muted" style="padding:10px 0" role="status">Loading…</p>' : det.err ? `<p class="warn" style="padding:10px 0">${esc(det.err)}</p>` : det.rows.length ? det.rows.map(t => `<div class="row${t.transfer ? ' tr' : ''}${t.pending ? ' pe' : ''}"><div class="m"><span class="t">${esc(t.merchant || t.name)}</span>${t.pending ? '<span class="tag">Pending</span>' : ''}${t.transfer ? '<span class="tag">Transfer</span>' : ''}</div><div class="amt${t.amount > 0 && !t.transfer ? ' in' : ''}">${t.amount > 0 ? '+' : ''}${usd2(t.amount)}</div></div>`).join('') : '<p class="muted" style="padding:10px 0">No transactions for this account.</p>'
         html += `<div class="adet"><label style="display:flex;align-items:center;gap:10px;font-size:13px;padding:10px 0 2px">Account type <select class="typepick field" style="width:auto" data-id="${esc(a.id)}">${typeOptions(a)}</select></label>${state.typeErr && state.typeErr.id === a.id ? `<p class="warn" role="alert">${esc(state.typeErr.msg)}</p>` : ''}<p class="muted" style="font-size:13px;padding:10px 0 2px">Recent transactions</p>${rows}
@@ -567,8 +602,7 @@ function accounts() {
 }
 async function setAccountType(id, type) {
   state.typeErr = null
-  try { await send('PATCH', '/accounts/' + encodeURIComponent(id), { type }); D.accounts = await api('/accounts'); derive() } catch (e) { state.typeErr = { id, msg: e.message } }
-  render()
+  try { await send('PATCH', '/accounts/' + encodeURIComponent(id), { type }); await refreshTotals() } catch (e) { state.typeErr = { id, msg: e.message }; render() }
 }
 async function openAccount(id) {
   state.open = state.open === id ? null : id
@@ -612,7 +646,7 @@ function spending() {
    ${rows.length ? rows.map((r, i) => {
     const av = avg(r), d = av == null ? null : r.v - av
     return `<button class="srow" data-act="spendcat" data-i="${i}"><span class="nm"><span class="dot" style="background:${r.color}"></span>${esc(r.name)}</span>
-      <span class="track"><span class="fill" style="width:${f1(r.v / mx * 100)}%;background:${r.color}"></span>${av != null ? `<span class="avg" style="left:calc(${f1(av / mx * 100)}% - 1px)"></span>` : ''}</span>
+      <span class="track"><span class="fill" style="width:${f1(Math.max(r.v, 0) / mx * 100)}%;background:${r.color}"></span>${av != null ? `<span class="avg" style="left:calc(${f1(av / mx * 100)}% - 1px)"></span>` : ''}</span>
       <span class="v">${usd0(r.v)}</span><span class="p">${pct(r.v / total)}</span>
       <span class="d">${n > 1 ? `${usd0(Math.round(r.v / n))} a month` : d == null ? (r.raw == null ? '' : 'No prior months') : `${usd0(Math.abs(d))} ${d >= 0 ? 'above' : 'below'} avg of ${usd0(av)}`}</span></button>`
   }).join('') : `<div class="empty">No spending in ${esc(label)}.</div>`}
@@ -723,11 +757,11 @@ function loadAlerts() {
   inflight.add('al')
   api('/alerts').then(v => { D.alerts = v }, e => { state.perr.al = e.message }).finally(() => { inflight.delete('al'); if (state.view === 'alerts' || state.view === 'overview') render() })
 }
-const openAl = () => (D.alerts || []).filter(a => !a.checked)
-const above = a => Math.round((a.so_far / a.usual_by_now - 1) * 100)
-// One line for the Overview: the newest charge by name, or the categories running high.
+// A usual-by-now of 0 leaves the ratio unbounded; the card then just says "above usual".
+const above = a => a.usual_by_now ? ` ${Math.round((a.so_far / a.usual_by_now - 1) * 100)}%` : ''
+// One line for the Overview: the newest charge Jev didn't call normal by name, or the categories running high.
 function alertLine() {
-  const open = openAl(); if (!open.length) return ''
+  const open = D.alerts || []; if (!open.length) return ''
   const top = open.find(a => a.tx), v = top && AL_JEV[top.jev]
   const text = top ? `${usd2(top.tx.amount)} at ${esc(top.tx.merchant)}${v ? ` (Jev says ${v[0]})` : ''}${open.length > 1 ? `, and ${open.length - 1} more, are worth a look.` : ' is worth a look.'}`
     : open.length > 1 ? `${open.length} spending categories are running high.` : `${esc(catName(open[0].category))} spending is running high.`
@@ -745,7 +779,7 @@ function alerts() {
     if (!a.tx) {
       const mx = Math.max(a.so_far, a.usual, 1), cat = esc(catName(a.category))
       return `<article class="acard"><div class="kicker"><span>Spending running high</span><span>${mName(a.month)}</span></div>
-      <h2 class="ahead">${cat} is ${above(a)}% above usual</h2>
+      <h2 class="ahead">${cat} is${above(a)} above usual</h2>
       <div class="figs"><div><b>${usd0(a.so_far)}</b><span>so far</span></div><div><b>${usd0(a.usual_by_now)}</b><span>usual by now</span></div><div><b>${usd0(a.usual)}</b><span>usual month</span></div></div>
       <div class="abar" aria-hidden="true"><i style="width:${f1(a.so_far / mx * 100)}%"></i><b style="left:calc(${f1(a.usual_by_now / mx * 100)}% - 1px)"></b></div>
       <div class="aacts"><button class="btn ghost sm" data-act="alfine" data-i="${i}">Fine this month</button><button class="btn ghost sm" data-act="alcat" data-i="${i}">See ${cat} spending</button></div></article>`
@@ -757,17 +791,16 @@ function alerts() {
     ${v ? `<p class="verdict v-${a.jev}">${v[1]}</p>` : ''}
     <div class="aacts"><button class="btn ghost sm" data-act="alfine" data-i="${i}">Looks fine</button><button class="btn ghost sm" data-act="altx" data-i="${i}">Open transaction</button></div></article>`
   }
-  const open = openAl(), checked = A.filter(a => a.checked)
+  const open = A
   return `${head}
   <p class="sub">Charges worth a second look, found after each sync from your own history. Mark the ones you recognize as fine; they won't come back. <a href="#transactions">Back to Transactions</a></p>
-  ${open.length ? `<div class="agrid">${open.map(card).join('')}</div>` : '<section class="panel"><div class="empty">Nothing to look at. New alerts show up here after a sync.</div></section>'}
-  ${checked.length ? `<p class="need"><button class="linkbtn" data-act="alchecked" aria-expanded="${!!state.alChecked}">${state.alChecked ? 'Hide' : 'Show'} ${checked.length} checked by Jev</button></p>` : ''}
-  ${state.alChecked && checked.length ? `<h2 class="asec">Checked, looked normal</h2><div class="agrid">${checked.map(card).join('')}</div>` : ''}`
+  ${open.length ? `<div class="agrid">${open.map(card).join('')}</div>` : '<section class="panel"><div class="empty">Nothing to look at. New alerts show up here after a sync.</div></section>'}`
 }
 
 /* ---------- Investments (#investments): where each investment account's change came from ---------- */
 // INV.data: last GET /investments for INV.period. Added = transfers in, payroll, conversions and share sales;
-// market change = end - start - added - dividends (computed by the server).
+// market change = end - start - added - dividends (computed by the server). Each account's "since" is the date it
+// is followed from; it is worth showing when that is later than the period's own start.
 const INV = { period: 'ytd', kind: 'all', chart: 'stack', hidden: new Set(), sort: 'end', dir: -1, data: null, err: '', open: new Set(), classing: null, form: [], formErr: '' }
 const INV_COLORS = ['var(--income)', 'var(--cat-x2)', 'var(--cat-transportation)', 'var(--cat-housing)', 'var(--cat-x0)', 'var(--cat-x1)', 'var(--cat-x3)']
 const invKind = a => /ira|401|403|roth|hsa|pension/i.test(a.name) ? 'Retirement' : /espp|rsu/i.test(a.name) ? 'Equity comp' : 'Taxable'
@@ -806,7 +839,7 @@ function investments() {
     ${invChart(INV.chart === 'stack' ? shown.filter(a => !INV.hidden.has(a.id)) : shown)}
     <p class="cap">${INV.chart === 'stack' ? 'Select an account in the legend to hide it.' : 'The gap between the lines is growth: dividends plus market change.'} Month-end balances. Drag across the chart to zoom in.</p></section>
   <section class="panel" style="margin-top:16px"><div class="tblwrap"><table class="invtbl"><thead><tr>${th('name', 'Account')}${th('start', 'Start')}${th('added', 'Added')}${th('dividends', 'Dividends')}${th('market', 'Market')}${th('ret', 'Return')}${th('end', 'Balance')}</tr></thead>
-    <tbody>${rows.map(a => `<tr data-act="invrow" data-v="${esc(a.id)}" tabindex="0"><td><span class="invn"><i style="background:${a.color}"></i><span><b>${esc(a.name)}</b><br><small>${esc(a.institution)} · ${a.kind}</small></span></span></td>
+    <tbody>${rows.map(a => `<tr data-act="invrow" data-v="${esc(a.id)}" tabindex="0"><td><span class="invn"><i style="background:${a.color}"></i><span><b>${esc(a.name)}</b><br><small>${esc(a.institution)} · ${a.kind}${a.since > INV.data.from ? ` · since ${esc(dMed(a.since))}` : ''}</small></span></span></td>
       <td>${usd0(a.start)}</td><td>${sgn(a.added)}</td><td>${sgn(a.dividends)}</td><td class="${a.market >= 0 ? 'up' : 'down'}">${sgn(a.market)}</td><td>${pc(ret(a.gain, a))}</td><td><b>${usd0(a.end)}</b></td></tr>`).join('')}</tbody>
     <tfoot><tr><td>Total</td><td>${usd0(T.start)}</td><td>${sgn(T.added)}</td><td>${sgn(T.dividends)}</td><td class="${T.market >= 0 ? 'up' : 'down'}">${sgn(T.market)}</td><td>${pc(ret(T.gain, T))}</td><td>${usd0(T.end)}</td></tr></tfoot></table></div>
     <p class="cap">Return is dividends plus market change over the starting balance plus half of what you added: a simple estimate, not the time-weighted return your brokerage reports. Select a row to open the account.</p></section>
@@ -1233,8 +1266,10 @@ function plan() {
   const dirty = planDirty(), P = dirty && PL.proj ? PL.proj.projection : D.projection, Dp = dirty && PL.proj ? PL.proj.data_projection : D.data_projection
   const changed = canon(v) !== canon(dataOnly(v))
   const ra = v.retire_age ?? D.defaults.retire_age, end = v.end_age ?? D.defaults.end_age, age = new Date().getFullYear() - v.birth_year
-  const at = (p, age) => (p.years.find(y => y.age === age) || p.years.at(-1)).assets
-  const lasts = p => p.run_out ? `Runs out at ${p.run_out}` : `Past ${p.years.at(-1).age}`
+  // Assets at the end of the year before retirement: in the retirement year withdrawals have already taken a share.
+  const at = (p, age) => (p.years.find(y => y.age === Math.max(age - 1, p.years[0].age)) || p.years.at(-1)).assets
+  // A single short year the plan recovers from is a temporary gap, not a run-out: run_out only comes when the money is out for good.
+  const lasts = p => p.run_out ? `Runs out at ${p.run_out}` : p.years.some(y => y.shortfall) ? `Short in ${p.years.find(y => y.shortfall).year}` : `Past ${p.years.at(-1).age}`
   const accts = D.baseline.accounts, acc = id => v.accounts?.[id] || {}
   const included = accts.filter(a => acc(a.id).include ?? a.include), nowV = included.reduce((s, a) => s + Math.max(0, a.balance), 0)
   const knob = ([k, label, kind, help]) => {
@@ -1270,12 +1305,12 @@ function plan() {
     <div class="pstats">
       <div><span>Included assets now</span><b>${r10k(nowV)}</b></div>
       <div><span>At retirement (${ra})</span><b>${r10k(at(P, ra))}</b>${changed ? `<small>Your data: ${r10k(at(Dp, D.defaults.retire_age))}</small>` : ''}</div>
-      <div><span>Lasts to ${end} in</span><b class="${chanceCls(P.chance)}">${pct(P.chance)} of markets</b>${changed ? `<small>Your data: ${pct(Dp.chance)}</small>` : ''}</div>
+      <div><span>Lasts to ${end} in</span><b class="${chanceCls(P.chance)}">${pct(P.chance)} of markets</b>${changed ? `<small>Your data: ${pct(Dp.chance)}</small>` : ''}<small>Swings ±${Math.round(P.swing * 100)}% a year, from your holdings</small></div>
       <div><span>In a steady market</span><b>${lasts(P)}</b>${changed ? `<small>Your data: ${lasts(Dp)}</small>` : ''}</div>
     </div>
     ${planChart(P, changed ? Dp : null, ra, v)}
-    <div class="legend"><span><i style="background:var(--income)"></i>${changed ? (dirty ? 'With your changes (not saved)' : 'Your plan') : 'From your data'}, steady market</span>${changed ? '<span><i class="dash"></i>From your data</span>' : ''}<span><i class="dash low"></i>A poor market: 1 in 10 do worse</span><span>Shaded: retirement</span><span style="color:var(--spend)">Events</span><span style="color:var(--cat-x2)">Goals</span></div>
-    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 500 possible markets with swings like a mostly-stock portfolio. Aim for 80% or more. Taxes are flat (taxable 12%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
+    <div class="legend"><span><i style="background:var(--income)"></i>${changed ? (dirty ? 'With your changes (not saved)' : 'Your plan') : 'From your data'}, steady market</span>${changed ? '<span><i class="dash"></i>From your data</span>' : ''}<span><i class="dash low"></i>A poor market: 1 in 10 markets end up below this each year</span><span>Shaded: retirement</span><span style="color:var(--spend)">Events</span><span style="color:var(--cat-x2)">Goals</span></div>
+    <p class="note">How to read it: the solid line is a market that grows the same every year. Real markets swing, and a crash early in retirement hurts most, so the plan is also run over 5,000 possible markets with a ±${Math.round(P.swing * 100)}% yearly swing taken from your holdings. Aim for 80% or more. Taxes are flat (taxable 15%, pre-tax 20%, Roth 0%, plus 10% on pre-tax and Roth before 59½).</p>
   </section>
   <section class="panel" style="margin-top:16px"><div class="phead"><h2>Your numbers</h2>
     ${dirty ? `<div class="frow" style="margin:0"><button class="btn" data-act="plankeep" ${PL.busy ? 'disabled' : ''}>Keep these changes</button><button class="btn ghost" data-act="planundo">Undo changes</button></div>` : changed ? '<button class="linkbtn" data-act="planalldata">Use all my data again</button>' : ''}</div>
@@ -1345,6 +1380,9 @@ function sourcesHTML(P, accts) {
   if (B.paired) left.push(`${usd0(B.paired)} a year moved between your cash and investment accounts that wasn’t matched as a transfer (up to 10 days apart): left out of income, spending and contributions.`)
   if (B.interest_monthly) left.push(`${usd0(B.interest_monthly * 12)} a year of interest paid into your deposit accounts: it’s their growth, so it isn’t income too.`)
   const unclear = B.unclear_sales.map(u => `${u.date} ${esc(name(u.account_id))}: ${usd0(u.amount)}`).join(' · ')
+  // Taxable accounts whose brokerage sent no cost basis keep the 80%-of-a-withdrawal-is-gains assumption; the
+  // rest are taxed on the share above their synced basis.
+  const noBasis = inPlan.filter(a => (PL.vals.accounts?.[a.id]?.bucket ?? a.bucket) === 'taxable' && !a.has_cost)
   const yr = P.years[0]?.year
   return `<details class="psec" ${PL.open?.sources ?? true ? 'open' : ''} data-sec="sources"><summary>Where the numbers come from <span class="muted">so nothing counts twice</span></summary>
     ${item(`Take-home pay: ${usd0(P.income_from_data)} a month`, `The average of your last ${m} months of deposits into checking, savings and cards (${usd0(B.income_monthly)} a month), less the sources you don’t count. Pick them under Your numbers.`)}
@@ -1353,7 +1391,7 @@ function sourcesHTML(P, accts) {
     ${left.length ? item('Left out', left.join('<br>')) : ''}
     ${unclear ? item('Stock sales we couldn’t place, left out', `${unclear}. None follows an RSU vest or ESPP purchase in the same account (in an account with both, within the week before). If they’re pay, raise Stock pay in Your numbers.`) : ''}
     ${yr && P.elapsed > 0 ? item(`${yr}: the rest of the year`, `Only the ${pct(1 - P.elapsed)} of ${yr} still ahead is projected; what’s past is already in your balances.`) : ''}
-    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock and the flat tax rates. Change any of them in Your numbers and Accounts.`)}
+    ${item('Assumed, not from your data', `Investment growth, inflation, market swings, Social Security until you put in yours, health costs, retirement spending, the after-tax share of unvested stock, the flat tax rates${noBasis.length ? ` and, on ${noBasis.map(a => esc(name(a.id))).join(' and ')} whose brokerage sent no cost basis, the 80% of a withdrawal that’s gains` : ''}. Change any of them in Your numbers and Accounts.`)}
   </details>`
 }
 // Included assets by age: the plan as a line and area, the data-only plan dashed, a poor market dotted,
@@ -1424,7 +1462,7 @@ function settings() {
   ${D.me?.auth ? `<section class="panel sec"><h2>Account</h2><div class="frow" style="margin:0"><span>Signed in as <strong>${esc(D.me.email)}</strong></span><button class="btn ghost" data-act="signout">Sign out</button></div></section>` : ''}
   ${backupsSection()}
   <section class="panel sec"><h2>Merchants</h2><p class="muted" style="font-size:13.5px">Rename merchants and merge duplicates, like a store that shows up under several names.</p><div class="frow"><a class="btn ghost" href="#merchants">Manage merchants ${icon('arrow', 16)}</a></div></section>
-  <section class="panel sec"><h2>Smart suggestions (Jev)</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.jev_enabled ? 'On' : 'Off'}</strong>${D.config.jev_enabled ? ` · ${D.config.jev_merchants} merchant${D.config.jev_merchants === 1 ? '' : 's'} scored and saved` : ''}. ${jevUsageLine()}${D.config.jev_enabled ? 'Merchants and accounts the local rules cannot place are sent to Jev: name, bank descriptions, typical amount, and income or spending; for accounts, institution, name, and balance sign; for alerts, the charge’s description, amount and reasons, card or bank account, your usual state and top categories.' : 'Set <code>JEV_API_KEY</code> and restart to turn it on. Nothing is sent to Jev while it is off.'}</p></section>
+  <section class="panel sec"><h2>Smart suggestions (Jev)</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.jev_enabled ? 'On' : 'Off'}</strong>${D.config.jev_enabled ? ` · ${D.config.jev_merchants} merchant${D.config.jev_merchants === 1 ? '' : 's'} scored and saved` : ''}. ${jevUsageLine()}${D.config.jev_enabled ? 'Merchants and accounts the local rules cannot place are sent to Jev: name, bank descriptions, typical amount, and income or spending; for accounts, institution, name, and balance sign; for alerts, the charge’s description, amount and reasons, card or bank account, your usual state and top categories.' : 'Set <code>JEV_API_KEY</code> and restart to turn it on. Nothing is sent to Jev while it is off.'}</p>${jevAccuracyTable()}</section>
   <section class="panel sec"><h2>Fund lookups</h2><p class="muted" style="font-size:13.5px"><strong>${D.config.fund_lookups ? 'On' : 'Off'}</strong>. ${D.config.fund_lookups ? 'After each sync, held fund tickers with no recent split are looked up in the SEC’s public fund filings to split them into stocks, bonds and cash. Only the tickers are sent.' : 'Set <code>SEC_USER_AGENT</code> (your name and email, which the SEC requires) and restart to classify funds from their SEC filings. Until then, set a split for each fund on the Investments page.'}</p></section>
   <section class="panel sec"><h2>Appearance</h2><div class="seg themeseg" role="group" aria-label="Theme">${['system', 'light', 'dark'].map(t => `<button data-act="themeset" data-v="${t}" aria-pressed="${state.theme === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div></section>`
 }
@@ -1434,6 +1472,16 @@ function jevUsageLine() {
   const n = x => x.toLocaleString('en-US'), cost = c => c == null ? '' : `, about $${c < 0.01 ? c.toFixed(4) : c.toFixed(2)}`
   const part = (label, p) => `${label}: ${n(p.requests)} request${p.requests === 1 ? '' : 's'}, ${n(p.input_tokens)} input + ${n(p.output_tokens)} output tokens${cost(p.cost)}`
   return `<br>${part('Last 30 days', u.last_30_days)}. ${part('All time', u.all_time)}. `
+}
+// Jev accuracy in Settings: per confidence band, how many merchants the owner has categorized and how many of those match Jev's saved answer. Hidden until a merchant has been judged.
+function jevAccuracyTable() {
+  const acc = D.config.jev_accuracy; if (!acc) return ''
+  const bands = [['90_up', '90% or more'], ['75_to_89', '75–89%'], ['50_to_74', '50–74%'], ['under_50', 'under 50%']]
+  if (!bands.some(([k]) => acc[k] && acc[k].merchants)) return ''
+  return `<table class="invtbl reptbl" style="margin-top:10px"><thead><tr><th>Jev's confidence</th><th>Merchants you categorized</th><th>Matched Jev</th></tr></thead><tbody>${bands.map(([k, label]) => {
+    const v = acc[k] || { merchants: 0, matches: 0 }
+    return `<tr><td>${label}</td><td>${v.merchants}</td><td>${v.merchants ? `${v.matches} (${Math.round(v.matches * 100 / v.merchants)}%)` : '—'}</td></tr>`
+  }).join('')}</tbody></table>`
 }
 async function loadRules() {
   state.rulesErr = ''
@@ -1548,12 +1596,16 @@ toastEl.addEventListener('pointerenter', () => clearTimeout(toastTimer))
 toastEl.addEventListener('focusin', () => clearTimeout(toastTimer))
 
 /* ---------- Review inbox (#review): uncategorized spending grouped by merchant ---------- */
-const R = { loaded: false, busy: false, err: '', sugErr: false, groups: [], done: 0, seq: 0 }
+const R = { loaded: false, busy: false, err: '', sugErr: false, groups: [], done: 0, seq: 0, bulk: null }
 const rvConf = c => c >= 0.75 ? 'Likely' : 'Maybe'
 const rvAmt = c => (c > 0 ? '+' : '') + usd2(c)
 const rvGroup = id => R.groups.find(g => g.id === id)
+// Bulk-accept candidates: suggestions at 90% or higher the owner has not changed, minus Transfer (which would
+// take rows out of spending).
+const rvBulkEligible = () => R.groups.filter(g => g.sug && g.sug.confidence >= 0.9 && g.sug.category !== 'Transfer' && g.cat === g.sug.category)
 async function loadReview() {
   const seq = ++R.seq
+  R.bulk = null
   if (!R.loaded) { R.busy = true; R.err = ''; paintReview() }
   try {
     const rows = []
@@ -1583,7 +1635,7 @@ async function loadReview() {
   paintReview()
 }
 function review() {
-  return `${banner()}<div class="pagehead"><h1>Review</h1><span class="muted" id="rvcount"></span>${D.config.jev_enabled ? `<button class="btn ghost sm" data-act="rvrejev" style="margin-left:auto" title="Jev's answers are saved per merchant. This forgets them and asks again, e.g. after you add categories.">Ask Jev again</button>` : ''}</div>
+  return `${banner()}<div class="pagehead"><h1>Review</h1><span class="muted" id="rvcount"></span>${D.config.jev_enabled ? `<button class="btn ghost sm" data-act="rvrejev" style="margin-left:auto" title="Jev's answers are saved per merchant. This forgets them for merchants you have not categorized yet and asks again in the background, e.g. after you add categories.">Ask Jev again</button>` : ''}</div>
   <p class="notecap">Uncategorized spending across all months, grouped by merchant, largest first. Accepting a merchant categorizes every one of its uncategorized transactions. Transfers and pending items are left out.</p>
   <div id="rvroot"></div>`
 }
@@ -1601,7 +1653,22 @@ function paintReview() {
       <p class="rvlinks"><a class="btn ghost" href="#transactions">Open Transactions</a><a class="btn ghost" href="#merchants">Manage merchants</a></p></div></div>`
     return
   }
-  root.innerHTML = `${R.sugErr ? '<p class="notecap warn2">Suggestions are unavailable right now. Pick a category for each merchant.</p>' : ''}<ul class="glist" aria-label="Merchants to review">${R.groups.map(groupHTML).join('')}</ul>`
+  root.innerHTML = `${R.bulk?.open ? rvBulkPanel() : rvBulkBar()}${R.sugErr ? '<p class="notecap warn2">Suggestions are unavailable right now. Pick a category for each merchant.</p>' : ''}<ul class="glist" aria-label="Merchants to review">${R.groups.map(groupHTML).join('')}</ul>`
+}
+function rvBulkBar() {
+  const list = rvBulkEligible()
+  if (!list.length) return ''
+  const n = list.reduce((s, g) => s + g.rows.length, 0)
+  return `<p class="rvbulk"><button class="btn sm" data-act="rvbulkopen">Accept ${list.length} suggestion${list.length === 1 ? '' : 's'} at 90% or higher (${n} transaction${n === 1 ? '' : 's'})</button></p>`
+}
+function rvBulkPanel() {
+  const list = rvBulkEligible(), sel = R.bulk.sel
+  return `<section class="rvbulkpanel" aria-label="Bulk accept suggestions">
+    <p class="notecap">Suggestions at 90% or higher that you have not changed. Untick any merchant to skip it; nothing is applied until you press Accept. Each merchant's future transactions get the same category.</p>
+    <ul class="rvbulks">${list.map(g => `<li><label><input type="checkbox" data-rvbulksel="${g.id}" ${sel.has(g.id) ? 'checked' : ''}> <b>${esc(g.name)}</b> — ${esc(catName(g.sug.category))} <span class="muted">(${g.rows.length} transaction${g.rows.length === 1 ? '' : 's'})</span></label></li>`).join('')}</ul>
+    ${R.bulk.err ? `<p class="rowmsg" role="alert">${esc(R.bulk.err)}</p>` : ''}
+    <button class="btn" data-act="rvbulksend" ${sel.size && !R.bulk.busy ? '' : 'disabled'}>${R.bulk.busy ? 'Accepting…' : `Accept ${sel.size} suggestion${sel.size === 1 ? '' : 's'}`}</button>
+    <button class="btn ghost" data-act="rvbulkcancel" ${R.bulk.busy ? 'disabled' : ''}>Cancel</button></section>`
 }
 function rvOptions(g) {
   const names = [...new Set([...D.cats, g.sug?.category, g.cat].filter(Boolean))]
@@ -1653,18 +1720,45 @@ async function rvAccept(id) {
   setTimeout(() => { li?.remove(); if (!R.groups.length) paintReview(); const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''; ($('#rvdone') || $('.grp'))?.focus() }, reduce ? 0 : 240)
   if (next) next.querySelector('.grp')?.focus({ preventScroll: false })
   const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''
-  cache.clear(); state.perr = {}; T.rows = []
-  api('/categories').then(c => { D.cats = c }).catch(() => {})
+  T.rows = []
   const n = u.ids.length
   toast(`${n} ${g.name} transaction${n === 1 ? '' : 's'} set to ${catName(cat)}${remember ? '. Future ones too.' : '.'}`, { undo: () => rvUndo(u) })
+  await refreshTotals()
 }
 async function rvUndo(u) {
   try {
     if (u.remember) await send('POST', '/suggestions/accept', { merchant: u.key, category: '', remember: true })
     else for (const id of u.ids) await send('PATCH', '/transactions/' + encodeURIComponent(id), { category: '' })
   } catch (e) { toast(`Could not undo: ${e.message}`, { err: true }); return }
-  R.done = Math.max(0, R.done - u.ids.length); cache.clear(); state.perr = {}
+  R.done = Math.max(0, R.done - u.ids.length)
   toast('Put back in the inbox.')
+  await refreshTotals()
+  if (state.view === 'review') loadReview() // the transactions are uncategorized again; loadReview repaints the list in place
+}
+async function rvBulkSend() {
+  if (!R.bulk || R.bulk.busy) return
+  const list = rvBulkEligible().filter(g => R.bulk.sel.has(g.id))
+  if (!list.length) return
+  const pairs = list.map(g => ({ merchant: g.key, category: g.sug.category }))
+  R.bulk.busy = true; R.bulk.err = ''; paintReview()
+  let out
+  try { out = await send('POST', '/suggestions/accept-all', { pairs }) } catch (e) { R.bulk.busy = false; R.bulk.err = e.message; paintReview(); return }
+  const ids = new Set(list.map(g => g.id))
+  const txns = list.reduce((s, g) => s + g.rows.length, 0)
+  R.done += txns
+  R.groups = R.groups.filter(g => !ids.has(g.id))
+  R.bulk = null
+  paintReview()
+  const h = $('#rvcount'); if (h) h.textContent = R.groups.length ? rvCounts() : ''
+  T.rows = []
+  toast(`Accepted ${out.merchants} merchant${out.merchants === 1 ? '' : 's'}, ${out.applied} transaction${out.applied === 1 ? '' : 's'} at the suggested categories.`, { undo: () => rvBulkUndo(pairs, txns) })
+  await refreshTotals()
+}
+async function rvBulkUndo(pairs, txns) {
+  try { await send('POST', '/suggestions/accept-all/undo', { pairs }) } catch (e) { toast(`Could not undo: ${e.message}`, { err: true }); return }
+  R.done = Math.max(0, R.done - txns)
+  toast('Put back in the inbox.')
+  await refreshTotals()
   if (state.view === 'review') loadReview()
 }
 
@@ -1735,9 +1829,9 @@ async function doMerge() {
   M.mg.busy = true; M.mg.err = ''; paintMerge()
   try { await send('POST', '/merchants/merge', { target: t.key, sources }) } catch (e) { M.mg.busy = false; M.mg.err = e.message; paintMerge(); return }
   $('#mdlg').close()
-  M.sel.clear(); cache.clear(); state.perr = {}; R.loaded = false
+  M.sel.clear(); R.loaded = false // merged merchants regroup the Review inbox
   toast(`Merged ${sources.length} into “${t.display_name}”.`)
-  await loadMerchants()
+  await refreshTotals()
 }
 async function renameMerchant(key, name) {
   name = name.trim()
@@ -1755,10 +1849,13 @@ document.addEventListener('click', e => {
   if (a === 'toastundo') { const u = toastUndo; hideToast(); u?.() }
   else if (a === 'toastx') hideToast()
   else if (a === 'rvaccept') rvAccept(id)
+  else if (a === 'rvbulkopen') { R.bulk = { open: true, busy: false, err: '', sel: new Set(rvBulkEligible().map(g => g.id)) }; paintReview() }
+  else if (a === 'rvbulkcancel') { R.bulk = null; paintReview() }
+  else if (a === 'rvbulksend') rvBulkSend()
   else if (a === 'rvexp') { const g = rvGroup(id); g.open = !g.open; repaintGroup(g, '.gexp') }
   else if (a === 'rvnewcancel') { const g = rvGroup(id); g.newing = false; repaintGroup(g, '.fsel') }
   else if (a === 'rvretry') { R.err = ''; loadReview() }
-  else if (a === 'rvrejev') { el.disabled = true; send('DELETE', '/suggestions/jev').then(() => api('/config')).then(c => { D.config = c; R.loaded = false; loadReview() }, err => { R.err = err.message; paintReview() }) }
+  else if (a === 'rvrejev') { el.disabled = true; send('DELETE', '/suggestions/jev').then(() => { toast('Asked Jev — new suggestions will appear in a few minutes.'); return api('/config') }).then(c => { D.config = c; R.loaded = false; loadReview() }, err => { R.err = err.message; paintReview() }) }
   else if (a === 'newsave') { const v = $('#newcat')?.value.trim(); if (v) applyCat(el.dataset.id, v, $('#always')?.checked); else $('#newcat')?.focus() }
   else if (a === 'msort') { M.sort = el.dataset.v; document.querySelectorAll('[data-act="msort"]').forEach(b => b.setAttribute('aria-pressed', b === el)); paintMerchants() }
   else if (a === 'mren') { M.editing = el.dataset.k; M.editErr = ''; paintMerchants(); const i = $('#mrn'); i?.focus(); i?.select() }
@@ -1775,6 +1872,12 @@ document.addEventListener('change', e => {
     const g = rvGroup(+t.dataset.rvpick)
     if (t.value === '__new') { g.newing = true; repaintGroup(g, '.fsel') } else if (t.value) { g.cat = t.value; g.err = ''; repaintGroup(g, '.fsel') }
   } else if (t.dataset.rvrem !== undefined) rvGroup(+t.dataset.rvrem).remember = t.checked
+  else if (t.dataset.rvbulksel !== undefined) {
+    const id = +t.dataset.rvbulksel
+    t.checked ? R.bulk.sel.add(id) : R.bulk.sel.delete(id)
+    const b = $('[data-act="rvbulksend"]')
+    if (b) { b.disabled = !R.bulk.sel.size; b.textContent = `Accept ${R.bulk.sel.size} suggestion${R.bulk.sel.size === 1 ? '' : 's'}` }
+  }
   else if (t.dataset.mchk !== undefined) { t.checked ? M.sel.add(t.dataset.mchk) : M.sel.delete(t.dataset.mchk); t.closest('.mrow').classList.toggle('picked', t.checked); paintMSel() }
   else if (t.name === 'mtarget') { M.mg.target = t.value; paintMerge(); $('#mdlg input:checked')?.focus() }
 })
@@ -1928,6 +2031,12 @@ document.addEventListener('click', e => {
   else if (a === 'more') fetchTx('more')
   else if (a === 'pick') { state.editing = d.id; state.editNew = false; state.txMsg = null; paintTx(); $('.pick')?.focus() }
   else if (a === 'pickcancel') { state.editing = null; paintTx() }
+  else if (a === 'unpair') {
+    send('DELETE', '/transactions/' + encodeURIComponent(d.id) + '/transfer').then(() => {
+      state.editing = null; state.txMsg = { t: 'Unpaired. These rows will stay separate.' }
+      refreshTotals() // the pair now counts in cash flow, so every total moves
+    }, e => { state.editing = null; state.txMsg = { t: `Could not unpair: ${e.message}`, err: true }; paintTx() })
+  }
   else if (a === 'acct') openAccount(d.id)
   else if (a === 'acctTx') { state.f = { ...blankF(), acct: d.id }; go('transactions') }
   else if (a === 'recq') { const r = D.recurring[+d.i]; state.f = { ...blankF(), q: r.name, flow: r.kind === 'income' ? 'in' : 'out' }; go('transactions') }
@@ -1938,7 +2047,6 @@ document.addEventListener('click', e => {
   else if (a === 'rechidden') { state.recHidden = !state.recHidden; render() }
   else if (a === 'retryrec') { delete state.perr.rec; render() }
   else if (a === 'retryal') { delete state.perr.al; render() }
-  else if (a === 'alchecked') { state.alChecked = !state.alChecked; render() }
   else if (a === 'altx') { const t = D.alerts[+d.i].tx; state.f = { ...blankF(), month: t.date.slice(0, 7), q: t.description }; go('transactions') }
   else if (a === 'alcat') { const p = D.alerts[+d.i]; state.f = { ...blankF(), month: p.month, cat: p.category }; go('transactions') }
   else if (a === 'alfine') {
@@ -1950,7 +2058,7 @@ document.addEventListener('click', e => {
   else if (a === 'sync') doSync()
   else if (a === 'rule1') { state.ruleDel = +d.id; render() }
   else if (a === 'ruleCancel') { state.ruleDel = null; render() }
-  else if (a === 'ruleOk') { state.ruleDel = null; send('DELETE', '/rules/' + d.id).then(() => { D.rules = null; cache.clear(); state.perr = {}; render() }, e => { state.rulesErr = e.message; render() }) }
+  else if (a === 'ruleOk') { state.ruleDel = null; send('DELETE', '/rules/' + d.id).then(() => { D.rules = null; refreshTotals() }, e => { state.rulesErr = e.message; render() }) } // deleting a rule re-categorizes transactions, so refresh the totals; render reloads the rule list
   else if (a === 'rulesretry') { state.rulesErr = ''; D.rules = null; render() }
   else if (a === 'planretry') { PL.err = ''; render() }
   else if (a === 'plansrc') { state.f = { ...blankF(), flow: 'in', q: d.v }; go('transactions') }

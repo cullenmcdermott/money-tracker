@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +127,27 @@ func TestPlanBaseline(t *testing.T) {
 	}
 }
 
+// A refund in a spending category nets off the baseline's spending and stays out of income.
+func TestPlanBaselineRefund(t *testing.T) {
+	a, today := planApp(t)
+	if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,user_category) VALUES('groc-back','chk','2026-08-10',50000,'GROCER RETURN','Groceries')`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := a.planBaseline(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The $500 refund comes off the five months' $30,000 of spending, and never reaches the income.
+	if b.Spending != 290000 || b.Income != 500000 {
+		t.Errorf("baseline spending %d, income %d, want 290000 and 500000", b.Spending, b.Income)
+	}
+	for _, s := range b.IncomeSources {
+		if s.Name == "GROCER RETURN" {
+			t.Errorf("refund %q counted as income", s.Name)
+		}
+	}
+}
+
 func TestClassifySales(t *testing.T) {
 	const lapse, espp, sale = "RESTRICTED STOCK LAPSE", "EMPLOYEE STOCK PURCHASE PLAN DEPOSIT", "SHARESALE"
 	kindOf := func(rows ...contribRow) (s planAccount, unclear int) {
@@ -207,7 +232,7 @@ func planCase(retire int, accounts ...projAccount) planInputs {
 func TestProjectByHand(t *testing.T) {
 	// Born 1980, so 46 in 2026; retires at 47; the plan ends at 48: three years.
 	in := planCase(47, projAccount{ID: "cash", Bucket: "cash", Balance: 800000, PenaltyFreeAge: 59.5},
-		projAccount{ID: "k", Bucket: "pretax", Balance: 10000000, Growth: 5, Contribution: 600000, PenaltyFreeAge: 59.5})
+		projAccount{ID: "k", Bucket: "pretax", Balance: 10000000, Growth: 5, Contribution: 600000, FromData: 600000, PenaltyFreeAge: 59.5})
 	in.EndAge, in.Income, in.Spending = 48, 500000, 400000
 	years, runOut := project(in)
 	want := []planYear{
@@ -226,6 +251,144 @@ func TestProjectByHand(t *testing.T) {
 		if years[i] != want[i] {
 			t.Errorf("year %d = %+v\n         want %+v", i, years[i], want[i])
 		}
+	}
+}
+
+// A taxable account with synced holdings is taxed on the real gain share of a withdrawal: the synced cost plus
+// the value of the cost-less cash holdings is the basis, growth leaves it alone and a withdrawal takes its share
+// of it with it, so what's above the basis is taxed and a holding at a loss pays no tax at all. Cost-less
+// holdings that aren't cash keep the 80%-of-gains assumption on their own value; an account with no cost at all
+// keeps Monarch's 80%-gains assumption.
+func TestTaxableBasis(t *testing.T) {
+	// Born 1980, so 46 in 2026, retired through 48: three years. $24,000 of spending a year and nothing else.
+	// The brokerage sent $5,000 of cost and $5,000 of cost-less money market against the $100,000 balance: the
+	// basis is $10,000, so a withdrawal's gain share is 90% and only 15% of that is grossed up.
+	in := planCase(46, projAccount{ID: "tax", Bucket: "taxable", Balance: 10000000, Growth: 10})
+	in.EndAge, in.Spending = 48, 200000
+	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, Cash: 500000, HasCost: true}}
+	// Year one, gain share 1 − 10,000/100,000 = 90%: 24,000 / (1 − 15% × 90%) = 27,745.66 taken, 3,745.66 tax;
+	// the basis falls to 10,000 × 72,254.34/100,000 = 7,225.43, and the 72,254.34 left then grows by 10% of
+	// 100,000 − 27,745.66/2 = 86,127.17, that is 8,612.72, to 80,867.06. Years two and three repeat: growth
+	// lifts the balance but leaves the basis alone, so the gain share rises (to about 91.1%, then 92.1%) and a
+	// little more is taken for the tax each time.
+	want := []planYear{
+		{Year: 2026, Age: 46, Spending: 2400000, Withdrawn: 2774566, Taxes: 374566, Assets: 8086706},
+		{Year: 2027, Age: 47, Spending: 2400000, Withdrawn: 2779700, Taxes: 379700, Assets: 5976692},
+		{Year: 2028, Age: 48, Spending: 2400000, Withdrawn: 2784544, Taxes: 384544, Assets: 3650590},
+	}
+	years, _ := project(in)
+	if len(years) != len(want) {
+		t.Fatalf("years = %+v", years)
+	}
+	for i := range want {
+		if years[i] != want[i] {
+			t.Errorf("year %d = %+v\n         want %+v", i, years[i], want[i])
+		}
+	}
+	// Costs past the balance (a holding at a loss): nothing is above the basis, so no tax and only the
+	// shortfall is withdrawn.
+	in.Costs = map[string]accountCosts{"tax": {Cost: 20000000, HasCost: true}}
+	if y, _ := project(in); y[0].Withdrawn != 2400000 || y[0].Taxes != 0 || y[1].Taxes != 0 || y[2].Taxes != 0 {
+		t.Errorf("at a loss: %+v", y)
+	}
+	// A cost-less holding that isn't cash keeps the 80%-of-gains assumption on its own value: $5,000 of cost
+	// and $5,000 of cost-less non-cash holdings put the basis at 5,000 + 20% of 5,000 = 6,000, a 94% share.
+	in.Costs = map[string]accountCosts{"tax": {Cost: 500000, Guess: 500000, HasCost: true}}
+	if y, _ := project(in); y[0].Withdrawn != 2793946 || y[0].Taxes != 393946 {
+		t.Errorf("cost-less non-cash holding: %+v", y[0])
+	}
+	// No cost data at all: 80% of a taxable withdrawal is gains.
+	in.Costs = nil
+	if y, _ := project(in); y[0].Withdrawn != 2727273 || y[0].Taxes != 327273 {
+		t.Errorf("with no cost data: %+v", y[0])
+	}
+}
+
+// A brokerage that reports values but no cost basis (common from SimpleFIN) is not cost data: the account
+// keeps the 80%-of-gains assumption, not a gain share of 0. A cost-less cash or money market holding counts as
+// basis; only a holding with a cost makes the basis known.
+func TestPlanBaselineCosts(t *testing.T) {
+	a, today := planApp(t)
+	if _, err := a.db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type,current) VALUES('stock','item','Equity Awards','investment',500000);
+		INSERT INTO holdings(account_id,raw) VALUES
+			('brk','{"symbol":"ACME","description":"Acme Corp","shares":"100","market_value":"80000"}'),
+			('stock','{"symbol":"ACME","description":"Acme Corp","shares":"100","market_value":"80000","cost_basis":"500"}'),
+			('stock','{"symbol":"SWPXX","description":"Sample cash reserve","shares":"1000","market_value":"30000"}'),
+			('stock','{"symbol":"GLOBEX","description":"Globex Corp","shares":"50","market_value":"20000"}')`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := a.planBaseline(context.Background(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// brk reports values with no cost anywhere: no cost data, the 80% assumption stays.
+	if c := b.costs["brk"]; c != (accountCosts{Guess: 8000000}) {
+		t.Errorf("brk costs = %+v, want the $80,000 holding guessed, no cost data", c)
+	}
+	// stock has a cost, a money market fund and a cost-less holding: the cost and money market are basis, the
+	// cost-less one is assumed 80% gains.
+	want := accountCosts{Cost: 5000000, Cash: 3000000, Guess: 2000000, HasCost: true}
+	if c := b.costs["stock"]; c != want {
+		t.Errorf("stock costs = %+v, want %+v", c, want)
+	}
+	for _, ac := range b.Accounts {
+		if want := ac.ID == "stock"; ac.HasCost != want {
+			t.Errorf("%s has_cost = %v, want %v", ac.ID, ac.HasCost, want)
+		}
+	}
+}
+
+// A Roth withdrawal before 59½ pays the 10% penalty on the whole take, though its gain share is nothing.
+func TestRothEarlyPenalty(t *testing.T) {
+	in := planCase(46, projAccount{ID: "r", Bucket: "roth", Balance: 10000000, PenaltyFreeAge: 59.5})
+	in.EndAge, in.Spending = 48, 200000
+	// 24,000 / (1 − 10%) = 26,666.67 taken, 2,666.67 penalty.
+	if y, _ := project(in); y[0].Withdrawn != 2666667 || y[0].Taxes != 266667 {
+		t.Errorf("Roth before 59½: %+v", y[0])
+	}
+}
+
+// A what-if contribution above the account's own data figure is new money on top of the surplus: the excess
+// comes out of the year's surplus, so the same pay isn't saved twice.
+func TestWhatIfContributionFromSurplus(t *testing.T) {
+	// Born 1980, working through 2027: $10,000 a month of pay, $7,500 of spending, $6,000 a year contributed
+	// from the data into a 401(k).
+	in := planCase(65, projAccount{ID: "k", Bucket: "pretax", Growth: 6, Contribution: 600000, FromData: 600000, PenaltyFreeAge: 59.5})
+	in.EndAge, in.Income, in.Spending, in.ExtraGrowth = 47, 1000000, 750000, 2
+	years, _ := project(in)
+	// No what-if: the $3,000 surplus grows in extra savings and the $6,000 contribution grows in the 401(k).
+	if years[0].Contributions != 600000 || years[0].Assets != 3000000+30000+600000+18000 {
+		t.Errorf("no what-if: %+v", years[0])
+	}
+	// A what-if of $16,000: the $10,000 above the data's $6,000 comes out of the $3,000 surplus, leaving $2,000
+	// for extra savings; the 401(k) grows on the whole $16,000.
+	in.Accounts[0].Contribution = 1600000
+	years, _ = project(in)
+	if years[0].Contributions != 1600000 {
+		t.Errorf("contributions = %d, want 1,600,000", years[0].Contributions)
+	}
+	if years[0].Assets != 2000000+20000+1600000+48000 {
+		t.Errorf("what-if: %+v", years[0])
+	}
+}
+
+// A single year with a small shortfall is a temporary gap, not "Runs out": run_out comes only when the money
+// does not recover and every year from an age on is short.
+func TestTemporaryShortfall(t *testing.T) {
+	// Born 1980, retired at 46: $15,000 a year of spending from $40,000 of cash, and Social Security of
+	// $50,000 a month from 49. The cash runs out partway through 48, $5,000 short that year; the Social
+	// Security covers 49, so the plan recovers.
+	in := planCase(46, projAccount{ID: "c", Bucket: "cash", Balance: 4000000})
+	in.EndAge, in.Spending, in.SSAge, in.SSMonthly = 49, 125000, 49, 5000000
+	years, runOut := project(in)
+	if runOut != 0 || years[2].Shortfall != 500000 || years[3].Shortfall != 0 {
+		t.Errorf("run out %d; gap year %+v, last year %+v", runOut, years[2], years[3])
+	}
+	// Without the Social Security the gap never closes: the money is out from 48 on.
+	in.SSAge = 200
+	years, runOut = project(in)
+	if runOut != 48 || years[2].Shortfall == 0 || years[3].Shortfall == 0 || years[3].Assets != 0 {
+		t.Errorf("run out %d; %+v, %+v", runOut, years[2], years[3])
 	}
 }
 
@@ -328,54 +491,71 @@ func TestProjectScenarios(t *testing.T) {
 }
 
 func TestPlanAPI(t *testing.T) {
-	a, _ := planApp(t)
-	var got struct {
-		Doc        *planDoc     `json:"doc"`
-		Baseline   planBaseline `json:"baseline"`
-		Projection *struct {
-			Years  []planYear `json:"years"`
-			RunOut int        `json:"run_out"`
-		} `json:"projection"`
-	}
-	a.call(t, "GET", "/api/plan", nil, 200, &got)
-	if got.Doc != nil || got.Projection != nil || len(got.Baseline.Accounts) == 0 {
-		t.Fatalf("before setup = %+v", got)
-	}
-	var bad map[string]string
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "retire_age": 5}, 400, &bad)
-	if !strings.Contains(bad["error"], "retire_age") {
-		t.Errorf("validation error = %q", bad["error"])
-	}
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "events": []map[string]any{{"kind": "expense", "name": "Car", "year": 2029, "amount": -5}}}, 400, &bad)
-	if !strings.Contains(bad["error"], "events[0].amount") {
-		t.Errorf("event validation error = %q", bad["error"])
-	}
-	a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985}, 200, &got)
-	if got.Doc == nil || got.Projection == nil || got.Projection.Years[0].Age != time.Now().Year()-1985 {
-		t.Fatalf("after setup = %+v", got.Projection)
-	}
+	// The baseline averages the complete months up to today, so the clock is pinned and the assertions run for a
+	// January and a December date, the fixture's months extended up to each date so every month of the window has
+	// data.
+	for _, pin := range []string{"2026-12-15", "2027-01-15"} {
+		t.Run(pin, func(t *testing.T) {
+			a, _ := planApp(t)
+			today, _ := time.Parse(time.DateOnly, pin)
+			a.now = func() time.Time { return today }
+			first := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+			for d := time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC); d.Before(first); d = d.AddDate(0, 1, 0) {
+				m := d.Format("2006-01")
+				if _, err := a.db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name) VALUES($1,'chk',$2,500000,'PAYROLL'),($3,'chk',$2,-300000,'GROCER')`,
+					"in"+m, m+"-05", "out"+m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got struct {
+				Doc        *planDoc     `json:"doc"`
+				Baseline   planBaseline `json:"baseline"`
+				Projection *struct {
+					Years  []planYear `json:"years"`
+					RunOut int        `json:"run_out"`
+				} `json:"projection"`
+			}
+			a.call(t, "GET", "/api/plan", nil, 200, &got)
+			if got.Doc != nil || got.Projection != nil || len(got.Baseline.Accounts) == 0 {
+				t.Fatalf("before setup = %+v", got)
+			}
+			var bad map[string]string
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "retire_age": 5}, 400, &bad)
+			if !strings.Contains(bad["error"], "retire_age") {
+				t.Errorf("validation error = %q", bad["error"])
+			}
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985, "events": []map[string]any{{"kind": "expense", "name": "Car", "year": 2029, "amount": -5}}}, 400, &bad)
+			if !strings.Contains(bad["error"], "events[0].amount") {
+				t.Errorf("event validation error = %q", bad["error"])
+			}
+			a.call(t, "PUT", "/api/plan", map[string]any{"birth_year": 1985}, 200, &got)
+			if got.Doc == nil || got.Projection == nil || got.Projection.Years[0].Age != today.Year()-1985 {
+				t.Fatalf("after setup = %+v", got.Projection)
+			}
 
-	// A what-if returns both projections and saves nothing.
-	var what struct {
-		Projection     planProjection `json:"projection"`
-		DataProjection planProjection `json:"data_projection"`
-	}
-	a.call(t, "POST", "/api/plan/projection", map[string]any{"birth_year": 1985, "spending_monthly": 100}, 200, &what)
-	if what.Projection.Years[1].Spending != 1200 || what.DataProjection.Years[1].Spending != 300000*12 {
-		t.Errorf("what-if spending = %d, data %d", what.Projection.Years[1].Spending, what.DataProjection.Years[1].Spending)
-	}
-	a.call(t, "GET", "/api/plan", nil, 200, &got)
-	if got.Doc.Spending != nil {
-		t.Errorf("a what-if was saved: %+v", got.Doc)
-	}
+			// A what-if returns both projections and saves nothing.
+			var what struct {
+				Projection     planProjection `json:"projection"`
+				DataProjection planProjection `json:"data_projection"`
+			}
+			a.call(t, "POST", "/api/plan/projection", map[string]any{"birth_year": 1985, "spending_monthly": 100}, 200, &what)
+			if what.Projection.Years[1].Spending != 1200 || what.DataProjection.Years[1].Spending != 300000*12 {
+				t.Errorf("what-if spending = %d, data %d", what.Projection.Years[1].Spending, what.DataProjection.Years[1].Spending)
+			}
+			a.call(t, "GET", "/api/plan", nil, 200, &got)
+			if got.Doc.Spending != nil {
+				t.Errorf("a what-if was saved: %+v", got.Doc)
+			}
 
-	req := httptest.NewRequest("PUT", "/api/plan", strings.NewReader(`{"birth_year":1990}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://evil.test")
-	w := httptest.NewRecorder()
-	security(a.routes()).ServeHTTP(w, req)
-	if w.Code != 403 {
-		t.Errorf("cross-origin PUT: HTTP %d", w.Code)
+			req := httptest.NewRequest("PUT", "/api/plan", strings.NewReader(`{"birth_year":1990}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://evil.test")
+			w := httptest.NewRecorder()
+			security(a.routes()).ServeHTTP(w, req)
+			if w.Code != 403 {
+				t.Errorf("cross-origin PUT: HTTP %d", w.Code)
+			}
+		})
 	}
 }
 
@@ -387,6 +567,7 @@ func TestResolvePlan(t *testing.T) {
 		{ID: "card", Include: false, Bucket: "cash", Balance: -300},
 	}, IncomeSources: []planSource{{Name: "PAYROLL", Amount: 4800000}, {Name: "OLD JOB", Amount: 1200000, Stopped: true}}}
 	growth, off := 5.0, false
+	on := true
 	spend := int64(250000)
 	doc := planDoc{BirthYear: 1985, Spending: &spend, Accounts: map[string]planAccountDoc{"k": {Growth: &growth}, "chk": {Include: &off}, "gone": {Include: &off}}}
 	jan1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -438,6 +619,29 @@ func TestResolvePlan(t *testing.T) {
 	if e := resolvePlan(doc, base, time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)).Elapsed; e != 274.0/365 {
 		t.Errorf("October 2 elapsed = %v", e)
 	}
+	// The market swing is weighted over the included accounts' holdings: k's $2,000 of bonds and ira's $2,000 of
+	// US stock is 12%; with the stock account left out, only the bonds' 6% is left.
+	base.allocs = map[string]allocation{"k": {Bonds: 200000}, "ira": {USStock: 200000}}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.12) > 1e-9 {
+		t.Errorf("swing = %v, want 0.12", got)
+	}
+	leftOut := false
+	doc.Accounts["ira"] = planAccountDoc{Include: &leftOut}
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.06) > 1e-9 {
+		t.Errorf("swing without the stock account = %v, want 0.06", got)
+	}
+	// The part of a balance the holdings don't cover counts as stock, like unclassified: an investment
+	// account whose brokerage sends no holdings gives 0.18, not 0.
+	base.allocs = nil
+	if got := resolvePlan(doc, base, jan1).Swing; math.Abs(got-0.18) > 1e-9 {
+		t.Errorf("swing with no holdings = %v, want 0.18", got)
+	}
+	// Cash accounts don't swing: with only the bank savings chk included, the all-cash plan has no swing.
+	k, ira := planAccountDoc{Include: &leftOut}, planAccountDoc{Include: &leftOut}
+	doc.Accounts["k"], doc.Accounts["ira"], doc.Accounts["chk"] = k, ira, planAccountDoc{Include: &on}
+	if got := resolvePlan(doc, base, jan1).Swing; got != 0 {
+		t.Errorf("all-cash swing = %v, want 0", got)
+	}
 }
 
 func TestSSFactor(t *testing.T) {
@@ -452,7 +656,7 @@ func TestSSFactor(t *testing.T) {
 // lasts in some paths; the same plan gives the same answer every time.
 func TestMarketRuns(t *testing.T) {
 	in := planCase(46, projAccount{ID: "b", Bucket: "taxable", Balance: 500000000, Growth: 6})
-	in.EndAge, in.Spending, in.Inflation = 90, 200000, 3
+	in.EndAge, in.Spending, in.Inflation, in.Swing = 90, 200000, 3, 0.12
 	if c, low := marketRuns(in); c != 1 || len(low) != 45 {
 		t.Errorf("rich: chance %v, %d years", c, len(low))
 	}
@@ -471,6 +675,24 @@ func TestMarketRuns(t *testing.T) {
 	}
 	if c2, _ := marketRuns(in); c2 != c {
 		t.Errorf("not repeatable: %v then %v", c, c2)
+	}
+}
+
+// The plan's market swing comes from the allocation: stock (US and international) at 18%, bonds at 6% and cash
+// at 0, weighted by value; unclassified and "other" holdings count as stock, and an all-cash plan has no swing.
+func TestMarketSwing(t *testing.T) {
+	for al, want := range map[allocation]float64{
+		{}:                                   0,    // no holdings at all
+		{Cash: 1000000}:                      0,    // all cash
+		{USStock: 500000, IntlStock: 500000}: 0.18, // all stock
+		{Bonds: 1000000}:                     0.06, // all bonds
+		{Unclassified: 1000000}:              0.18, // unclassified counts as stock
+		{Other: 1000000}:                     0.18, // other counts as stock
+		{USStock: 250000, IntlStock: 250000, Bonds: 500000}: 0.12, // half stock, half bonds
+	} {
+		if got := marketSwing(al); math.Abs(got-want) > 1e-9 {
+			t.Errorf("%+v: swing %v, want %v", al, got, want)
+		}
 	}
 }
 
@@ -594,5 +816,121 @@ func TestPlanPaired(t *testing.T) {
 	}
 	if !p["o1"] || !p["i1"] || !p["o2"] || !p["i2"] || p["refund"] || moved != 50000+2*9900 {
 		t.Errorf("pairs = %v, moved %d", p, moved)
+	}
+}
+
+// TestPlanSnapshots: a successful sync saves the Plan's projection once a month. Two syncs in one month keep one
+// row and a changed plan doesn't touch it; the next month adds a row; a plan that can't be projected stores
+// nothing without failing the sync; backup and restore carry the table.
+func TestPlanSnapshots(t *testing.T) {
+	t.Setenv("BACKUP_DIR", filepath.Join(t.TempDir(), "backups"))
+	a, today := planApp(t)
+	db := a.db
+	cur := today
+	a.now = func() time.Time { return cur }
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"accounts":[]}`)
+	}))
+	defer server.Close()
+	a.simplefin = simplefinClient{client: server.Client(), accessURL: strings.Replace(server.URL, "https://", "https://user:pass@", 1) + "/simplefin", progress: &syncProgress{}}
+	if err := a.ensureSimplefinItem(); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", nil))
+		if rec.Code != 200 {
+			t.Fatalf("sync: HTTP %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rows := func() []string {
+		t.Helper()
+		out := []string{}
+		rw, err := db.Query(`SELECT month||'|'||doc FROM plan_snapshots ORDER BY month`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rw.Close()
+		for rw.Next() {
+			var s string
+			if err := rw.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, s)
+		}
+		if err := rw.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// No birth year: the plan can't be projected, so a sync stores nothing but still succeeds.
+	if _, err := db.Exec(`INSERT INTO plan(id,doc) VALUES(1,'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if got := rows(); len(got) != 0 {
+		t.Fatalf("rows after unprojectable plan = %v, want none", got)
+	}
+	if _, err := db.Exec(`UPDATE plan SET doc='{"birth_year":1985,"retire_age":60,"spending_monthly":300000}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	sync() // the second sync in the month must not touch the row
+	one := rows()
+	if len(one) != 1 || !strings.HasPrefix(one[0], "2026-09|") {
+		t.Fatalf("rows after two syncs = %v, want one for 2026-09", one)
+	}
+	// A plan changed mid-month doesn't change the stored row.
+	if _, err := db.Exec(`UPDATE plan SET doc='{"birth_year":1985,"retire_age":62}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if got := rows(); !reflect.DeepEqual(got, one) {
+		t.Fatalf("rows after changing the plan = %v, want %v", got, one)
+	}
+	// The next month adds its own row.
+	cur = today.AddDate(0, 1, 0)
+	sync()
+	if got := rows(); len(got) != 2 || !strings.HasPrefix(got[1], "2026-10|") {
+		t.Fatalf("rows after the next month = %v, want two", got)
+	}
+	// The snapshot holds the yearly path GET /api/plan shows, without the market simulation.
+	var raw []byte
+	if err := db.QueryRow(`SELECT years FROM plan_snapshots WHERE month='2026-09'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var years []planYear
+	if err := json.Unmarshal(raw, &years); err != nil {
+		t.Fatal(err)
+	}
+	if len(years) == 0 || years[0].Year != 2026 {
+		t.Fatalf("stored years = %+v", years)
+	}
+	// Backup and restore keep the table.
+	path := makeBackup(t, db)
+	dst, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := restoreLocked(context.Background(), dst, path); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	rw, err := dst.Query(`SELECT month FROM plan_snapshots ORDER BY month`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rw.Next() {
+		var m string
+		if err := rw.Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, m)
+	}
+	rw.Close()
+	if want := []string{"2026-09", "2026-10"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored months = %v, want %v", got, want)
 	}
 }

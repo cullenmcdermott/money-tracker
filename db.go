@@ -62,11 +62,16 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	sort.Strings(files)
+	seen := map[int]string{}
 	for _, file := range files {
 		n, err := strconv.Atoi(strings.SplitN(path.Base(file), "_", 2)[0])
 		if err != nil {
 			return fmt.Errorf("migration %s: name must start with a number: %w", file, err)
 		}
+		if prev, ok := seen[n]; ok { // a version applies once, so the second file would be skipped silently
+			return fmt.Errorf("migration %s: number already used by %s", file, prev)
+		}
+		seen[n] = file
 		body, err := migrations.ReadFile(file)
 		if err != nil {
 			return err
