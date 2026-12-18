@@ -33,14 +33,18 @@ const transferWindow = 5 * 24 * time.Hour
 // window in another account: a charge on a credit card account (a card payment is the inflow side, never the
 // charge), and inside investment (or other) accounts dividends, interest, buys and reinvestments — money earned
 // or moved within the account, not moved between own accounts. A SimpleFIN reinvested dividend arrives as the
-// same name, date and amount with opposite signs in the account; both halves count. Pay-ins stay eligible:
-// "CASH", "FUNDS RECEIVED", "JOURNAL ...", conversions, withdrawals, and payments into a card. tx, acct are
+// same name, date and amount with opposite signs in the account; both halves count. An outflow only pairs when
+// its name marks it as money leaving to your own accounts: contribution, funds received, withdrawal, restricted
+// stock, stock purchase plan, journal, conversion, or a transfer word — TFR, TRANSFER, WIRE, ACH, EFT,
+// DISBURSEMENT, DISTRIBUTION, DIRECT DEBIT (whole words, short ones delimited by Postgres \m/\M boundaries so
+// they never match inside a fund name). Pay-ins stay eligible: "CASH", "FUNDS RECEIVED", "JOURNAL ...",
+// conversions, withdrawals, and payments into a card. tx, acct are
 // the SQL names of the transactions row and its joined accounts row.
 func notATransferSide(tx, acct string) string {
 	return fmt.Sprintf(`((%[2]s.type='credit' AND %[1]s.amount<0)
 		OR (%[2]s.type IN ('investment','other') AND (
 			%[1]s.name ~* 'dividend|interest|bank int\M|capital gain'
-			OR (%[1]s.amount<0 AND %[1]s.name !~* 'contribution|funds received|withdrawal|restricted stock|stock purchase plan|journal|conversion')
+			OR (%[1]s.amount<0 AND %[1]s.name !~* 'contribution|funds received|withdrawal|restricted stock|stock purchase plan|journal|conversion|\mtfr\M|\mtransfer\M|\mwire\M|\mach\M|\meft\M|disbursement|distribution|direct debit')
 			OR EXISTS (SELECT 1 FROM transactions o WHERE o.id<>%[1]s.id AND o.account_id=%[1]s.account_id
 				AND o.date=%[1]s.date AND o.name=%[1]s.name AND o.amount=-%[1]s.amount))))`, tx, acct)
 }

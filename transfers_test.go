@@ -392,3 +392,62 @@ func TestUnpairTransfer(t *testing.T) {
 		}
 	}
 }
+
+// TestTransferBrokerageWithdrawal checks that ordinary withdrawals named with transfer words pair from an
+// investment account to a depository account, and that existing pairs keep their transfer_id across a rematch.
+func TestTransferBrokerageWithdrawal(t *testing.T) {
+	withBrokerage := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db := transferDB(t)
+		if _, err := db.Exec(`INSERT INTO accounts(id,item_id,name,guessed_type) VALUES
+			('brk','item','Fabrikam Brokerage','investment')`); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	transferNamed := func(t *testing.T, db *sql.DB, id, account, date, name string, amount int64) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name,pending) VALUES($1,$2,$3,$4,$5,false)`, id, account, date, amount, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, name := range []string{
+		"Tfr to Checking",
+		"Transfer to Checking",
+		"Electronic Funds Transfer Paid",
+		"WIRE OUT",
+		"ACH Withdrawal",
+		"EFT to bank",
+		"Partial distribution",
+		"Disbursement",
+		"Direct Debit",
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := withBrokerage(t)
+			transferNamed(t, db, "out", "brk", "2026-09-01", name, -500000)
+			transferNamed(t, db, "in", "checking", "2026-09-02", name, 500000)
+			runTransferMatch(t, db)
+			for id, want := range map[string]string{"out": "in", "in": "out"} {
+				if peer := transferPeer(t, db, id); !peer.Valid || peer.String != want {
+					t.Fatalf("%s transfer_id = %v, want %s", id, peer, want)
+				}
+			}
+		})
+	}
+
+	t.Run("keeps existing pair", func(t *testing.T) {
+		db := withBrokerage(t)
+		transferNamed(t, db, "out", "brk", "2026-09-01", "Tfr to Checking", -500000)
+		transferNamed(t, db, "in", "checking", "2026-09-02", "Tfr to Checking", 500000)
+		if _, err := db.Exec(`UPDATE transactions SET transfer_id=CASE id WHEN 'out' THEN 'in' ELSE 'out' END`); err != nil {
+			t.Fatal(err)
+		}
+		runTransferMatch(t, db)
+		for id, want := range map[string]string{"out": "in", "in": "out"} {
+			if peer := transferPeer(t, db, id); !peer.Valid || peer.String != want {
+				t.Fatalf("%s transfer_id = %v, want %s", id, peer, want)
+			}
+		}
+	})
+}
