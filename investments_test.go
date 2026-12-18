@@ -77,6 +77,64 @@ func TestInvestmentActivityKinds(t *testing.T) {
 	}
 }
 
+// The duplicate-sale filter must drop only a true gross/net duplicate, not same-named payouts that are
+// normal activity: several dividends or contributions reinvested on one day, or several sales journaled out.
+func TestActivityKeepsSameDayRows(t *testing.T) {
+	db, err := openTestDB(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO items(id) VALUES('item');
+		INSERT INTO accounts(id,item_id,name,guessed_type) VALUES('brk','item','Fabrikam Broker','investment')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO transactions(id,account_id,date,amount,name) VALUES
+		-- 2026-09-01: three dividends, each reinvested by its own outflow.
+		('div-1','brk','2026-09-01',10000,'Dividend'),
+		('div-2','brk','2026-09-01',20000,'Dividend'),
+		('div-3','brk','2026-09-01',30000,'Dividend'),
+		('reinv-1','brk','2026-09-01',-10000,'Reinvestment'),
+		('reinv-2','brk','2026-09-01',-20000,'Reinvestment'),
+		('reinv-3','brk','2026-09-01',-30000,'Reinvestment'),
+		-- 2026-09-02: a retirement-plan payday: two contributions, each bought.
+		('pay-1','brk','2026-09-02',50000,'Contribution'),
+		('pay-2','brk','2026-09-02',25000,'Contribution'),
+		('buy-1','brk','2026-09-02',-50000,'Buy'),
+		('buy-2','brk','2026-09-02',-25000,'Buy'),
+		-- 2026-09-03: two sales under one name, each journaled out.
+		('sale-1','brk','2026-09-03',100000,'Sale'),
+		('sale-2','brk','2026-09-03',300000,'Sale'),
+		('jour-1','brk','2026-09-03',-100000,'Journal To Checking XY99'),
+		('jour-2','brk','2026-09-03',-300000,'Journal To Checking XY99'),
+		-- 2026-09-04: a sale sent twice while it settles: once gross, once net of a small fee, then a journal
+		-- out equal to the net. Only the net one counts.
+		('gross','brk','2026-09-04',100000,'Sale'),
+		('net','brk','2026-09-04',99500,'Sale'),
+		('jour','brk','2026-09-04',-99500,'Journal To Checking XY99')`); err != nil {
+		t.Fatal(err)
+	}
+	// All three same-day payouts stay: each day's counted rows sum to the full amount, and on 2026-09-04 only
+	// the net sale is left (the gross 100000 duplicate is dropped, so internal is 99500, not 199500).
+	for _, c := range []struct {
+		date, kind string
+		sum        int64
+	}{
+		{"2026-09-01", "income", 60000},       // all three dividends counted
+		{"2026-09-02", "contribution", 75000}, // both contributions counted
+		{"2026-09-03", "internal", 400000},    // both sales counted, each journaled out
+		{"2026-09-04", "internal", 99500},     // only the net sale counted
+	} {
+		var got int64
+		if err := db.QueryRow(`SELECT COALESCE(SUM(amount), 0) FROM investment_activity WHERE date = $1 AND kind = $2`, c.date, c.kind).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != c.sum {
+			t.Errorf("%s %s = %d, want %d", c.date, c.kind, got, c.sum)
+		}
+	}
+}
+
 func TestInvestmentsBreakdown(t *testing.T) {
 	db, err := openTestDB(t)
 	if err != nil {
