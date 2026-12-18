@@ -6,9 +6,8 @@ bin/
 /money-tracker
 web/dist/
 web/node_modules/
-.flox/cache
-.flox/run
-.flox/log
+.direnv/
+/result
 .claude/
 .impeccable/
 
