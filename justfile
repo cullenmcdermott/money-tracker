@@ -67,8 +67,9 @@ test *args:
 simplefin-claim:
     go run . simplefin-claim
 
-docker:
-    docker build -t money-tracker .
+# Build the container image with Nix and load it into Docker: `just image` or `just image amd64`.
+image arch="arm64":
+    $(nix build --no-link --print-out-paths .#image-{{arch}}) | docker load
 
 db:
     psql "$DATABASE_URL"

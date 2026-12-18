@@ -20,7 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	_ "time/tzdata" // zone data in the binary, so TZ works in the distroless image
+	_ "time/tzdata" // zone data in the binary, so TZ works wherever the binary runs
 
 	"go.opentelemetry.io/otel/trace"
 )

@@ -21,7 +21,7 @@ The screenshots use invented data from `scripts/demo_seed.py`.
 
 ### Try it locally
 
-You need Go, Node, Postgres 17 and [just](https://just.systems). `flox activate` provides all four.
+You need Go, Node, Postgres 17 and [just](https://just.systems). `nix develop` provides all four (or `direnv allow`, which loads it whenever you enter the folder).
 
 ```sh
 just demo
@@ -210,7 +210,7 @@ For history older than SimpleFIN's and Monarch's, download your banks' PDF state
 money-tracker import-statements [--account <account id or last digits>] [--dry-run] statements/*.pdf
 ```
 
-- It needs poppler's `pdftotext` (in the flox environment; set `PDFTOTEXT` to point elsewhere). Chase and USAA card statements, USAA checking and savings statements (both layouts) and Vanguard brokerage statements are read.
+- It needs poppler's `pdftotext` (in the Nix dev shell; set `PDFTOTEXT` to point elsewhere). Chase and USAA card statements, USAA checking and savings statements (both layouts) and Vanguard brokerage statements are read.
 - A bank or card statement is imported only when its transactions add up from its opening to its closing balance; one that doesn't is listed and skipped. Investment statements can't be checked that way, so their activity and closing value are taken as read.
 - Each statement's closing balance is added to the account's balance history on dates that have none.
 - Accounts are matched by the statement's last 4 digits. A card whose number changed over the years needs `--account`, with the account's current last digits or its id.
@@ -239,12 +239,19 @@ money-tracker import-statements [--account <account id or last digits>] [--dry-r
 
 ## Releases
 
-CI runs on [Depot CI](https://depot.dev/docs/ci/overview) (`.depot/workflows/ci.yml`). Every PR and push runs vet and the tests. Pushes to `main` and `v*` tags also build the multi-arch image with provenance and SBOM, push it to GHCR and sign the digest with the repo's cosign key:
+CI runs on [Depot CI](https://depot.dev/docs/ci/overview) (`.depot/workflows/ci.yml`). Everything is built by `flake.nix`: every PR and push runs vet and the tests (`nix flake check`) and builds both images. Pushes to `main` and `v*` tags also push them to GHCR as one multi-arch image and sign the digest with the repo's cosign key:
 
 ```sh
 cosign verify --key cosign.pub ghcr.io/cullenmcdermott/money-tracker@sha256:<digest>
 ```
 
-Actions are pinned to commit SHAs and base images to digests, so bump them by hand. Deploy by digest.
+Each architecture's image also carries a signed SBOM (CycloneDX, listing the Go modules) and SLSA provenance (the flake output and its Nix build inputs). Use that architecture's digest from `docker buildx imagetools inspect`:
+
+```sh
+cosign verify-attestation --key cosign.pub --type cyclonedx ghcr.io/cullenmcdermott/money-tracker@sha256:<arch digest>
+cosign verify-attestation --key cosign.pub --type slsaprovenance1 ghcr.io/cullenmcdermott/money-tracker@sha256:<arch digest>
+```
+
+Actions are pinned to commit SHAs, so bump them by hand; the toolchain is pinned by `flake.lock` (`nix flake update`). After `go.sum` changes, update `vendorHash` in `flake.nix`: the build fails and prints the new value. Deploy by digest.
 
 CI secrets live in Depot, not GitHub: `GHCR_TOKEN`, `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD`. To rotate the key, run `cosign generate-key-pair`, store both values with `depot ci secrets add --repo cullenmcdermott/money-tracker`, and commit the new `cosign.pub`.

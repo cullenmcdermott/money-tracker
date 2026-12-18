@@ -1,6 +1,6 @@
 package main
 
-// Backups: an in-process logical dump (the image is distroless, so there is no pg_dump). Every app table is copied
+// Backups: an in-process logical dump (the image holds only the app, so there is no pg_dump). Every app table is copied
 // with COPY ... TO STDOUT (CSV) inside one REPEATABLE READ read-only transaction, so the snapshot is consistent, and
 // written into a gzipped tar with a manifest. Restore truncates the app tables and COPYs the CSVs back in one transaction.
 // The dump holds all financial data, so treat BACKUP_DIR as sensitive (credentials are not in the database).
